@@ -42,6 +42,17 @@ fn outcome_of(result: &Result<()>) -> Outcome {
     }
 }
 
+/// What to tell the user at startup: nothing when tracing isn't configured.
+fn tracing_notice(telemetry: &Telemetry) -> Option<UiEvent> {
+    if let Some(problem) = telemetry.problem() {
+        Some(UiEvent::Error(format!("tracing: {problem}")))
+    } else {
+        telemetry
+            .host()
+            .map(|host| UiEvent::Info(format!("tracing to {host}")))
+    }
+}
+
 /// From the UI to the agent.
 pub enum Cmd {
     User {
@@ -102,15 +113,8 @@ impl Agent {
     }
 
     pub async fn run(mut self, mut commands: UnboundedReceiver<Cmd>) {
-        if self.telemetry.enabled() {
-            let host = self.telemetry.host().unwrap_or_default();
-            self.send(if host.starts_with("https://") {
-                UiEvent::Error(
-                    "tracing: https hosts aren't supported; traces will not be sent".into(),
-                )
-            } else {
-                UiEvent::Info(format!("tracing to {host}"))
-            });
+        if let Some(event) = tracing_notice(&self.telemetry) {
+            self.send(event);
         }
         while let Some(cmd) = commands.recv().await {
             match cmd {
@@ -172,10 +176,20 @@ impl Agent {
             let generation = trace.generation(step, &self.client.profile.model, || {
                 self.client.request_body(&self.messages, &tool_defs)
             });
-            let turn = self
+            let turn = match self
                 .client
                 .stream_chat(&self.messages, &tool_defs, &self.events, cancel)
-                .await?;
+                .await
+            {
+                Ok(turn) => turn,
+                Err(e) => {
+                    // A cancelled step is dropped; the turn already says so.
+                    if !e.is::<Cancelled>() {
+                        generation.fail(&format!("{e:#}"));
+                    }
+                    return Err(e);
+                }
+            };
             generation.finish(&turn);
             if let Some(usage) = turn.usage {
                 self.send(UiEvent::Usage(usage));
@@ -368,6 +382,22 @@ mod tests {
         assert!(matches!(
             outcome_of(&Err(anyhow::anyhow!("boom"))),
             Outcome::Error(m) if m == "boom"
+        ));
+    }
+
+    #[test]
+    fn tracing_notice_by_state() {
+        assert!(tracing_notice(&Telemetry::disabled()).is_none());
+
+        let keys = |k: &str| match k {
+            "LANGFUSE_PUBLIC_KEY" | "LANGFUSE_SECRET_KEY" => Some("x".to_string()),
+            "LANGFUSE_HOST" => Some("https://h".to_string()),
+            _ => None,
+        };
+        let bad = Telemetry::init_from(keys);
+        assert!(matches!(
+            tracing_notice(&bad),
+            Some(UiEvent::Error(m)) if m.starts_with("tracing: https hosts aren't supported")
         ));
     }
 }

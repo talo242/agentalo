@@ -10,6 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use opentelemetry::trace::{Span, Status, TraceContextExt, Tracer, TracerProvider};
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
+use opentelemetry_sdk::Resource;
 #[cfg(test)]
 use opentelemetry_sdk::trace::SpanExporter as SdkSpanExporter;
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span as SdkSpan};
@@ -40,6 +41,10 @@ pub fn config_from(env: impl Fn(&str) -> Option<String>) -> Option<ExportConfig>
         authorization: format!("Basic {}", STANDARD.encode(format!("{public}:{secret}"))),
         host,
     })
+}
+
+fn resource() -> Resource {
+    Resource::builder().with_service_name("agentalo").build()
 }
 
 #[derive(Clone)]
@@ -75,16 +80,36 @@ impl Inner {
 }
 
 #[derive(Clone)]
-pub struct Telemetry(Option<Inner>);
+pub struct Telemetry(Option<Inner>, Option<String>);
 
 impl Telemetry {
     pub fn init() -> Telemetry {
-        config_from(|k| std::env::var(k).ok())
-            .and_then(Self::from_config)
-            .unwrap_or_else(Self::disabled)
+        Self::init_from(|k| std::env::var(k).ok())
     }
 
-    fn from_config(config: ExportConfig) -> Option<Telemetry> {
+    /// Not configured is silent; configured but unusable is disabled with a
+    /// problem the caller can show.
+    pub(crate) fn init_from(env: impl Fn(&str) -> Option<String>) -> Telemetry {
+        match config_from(env) {
+            None => Self::disabled(),
+            Some(config) => {
+                Self::from_config(config).unwrap_or_else(|problem| Telemetry(None, Some(problem)))
+            }
+        }
+    }
+
+    fn from_config(config: ExportConfig) -> Result<Telemetry, String> {
+        let scheme_end = config.host.find("://").unwrap_or(0);
+        let scheme = config.host[..scheme_end].to_ascii_lowercase();
+        if scheme == "https" {
+            return Err("https hosts aren't supported; traces will not be sent".into());
+        }
+        if scheme != "http" {
+            return Err(format!(
+                "LANGFUSE_HOST must start with http:// (got {}); traces will not be sent",
+                config.host
+            ));
+        }
         let exporter = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .with_endpoint(config.endpoint)
@@ -93,26 +118,34 @@ impl Telemetry {
                 config.authorization,
             )]))
             .build()
-            .ok()?;
+            .map_err(|e| format!("{e}; traces will not be sent"))?;
         let provider = SdkTracerProvider::builder()
+            .with_resource(resource())
             .with_batch_exporter(exporter)
             .build();
-        Some(Telemetry(Some(Inner::new(provider, &config.host))))
+        Ok(Telemetry(Some(Inner::new(provider, &config.host)), None))
     }
 
     pub fn disabled() -> Telemetry {
-        Telemetry(None)
+        Telemetry(None, None)
+    }
+
+    /// Why tracing is off although it was configured.
+    pub fn problem(&self) -> Option<&str> {
+        self.1.as_deref()
     }
 
     /// Synchronous exporter, for tests.
     #[cfg(test)]
     pub fn with_exporter(exporter: impl SdkSpanExporter + 'static) -> Telemetry {
         let provider = SdkTracerProvider::builder()
+            .with_resource(resource())
             .with_simple_exporter(exporter)
             .build();
-        Telemetry(Some(Inner::new(provider, "test")))
+        Telemetry(Some(Inner::new(provider, "test")), None)
     }
 
+    #[cfg(test)]
     pub fn enabled(&self) -> bool {
         self.0.is_some()
     }
@@ -234,6 +267,18 @@ impl Turn {
 pub struct Generation(Option<SdkSpan>);
 
 impl Generation {
+    /// The model call failed. Not for cancellation; drop the span instead.
+    pub fn fail(self, message: &str) {
+        let Some(mut span) = self.0 else { return };
+        span.set_attribute(KeyValue::new("langfuse.observation.level", "ERROR"));
+        span.set_attribute(KeyValue::new(
+            "langfuse.observation.status_message",
+            message.to_string(),
+        ));
+        span.set_status(Status::error(message.to_string()));
+        span.end();
+    }
+
     pub fn finish(self, turn: &AssistantTurn) {
         let Some(mut span) = self.0 else { return };
         let output = json!({
@@ -347,6 +392,63 @@ mod tests {
         let c = config_from(env(&[keys[0], keys[1], ("LANGFUSE_HOST", "http://h:1/")])).unwrap();
         assert_eq!(c.host, "http://h:1");
         assert_eq!(c.endpoint, "http://h:1/api/public/otel/v1/traces");
+    }
+
+    const KEYS: [(&str, &str); 2] = [("LANGFUSE_PUBLIC_KEY", "pk"), ("LANGFUSE_SECRET_KEY", "sk")];
+
+    fn init_with_host(host: &str) -> Telemetry {
+        Telemetry::init_from(env(&[KEYS[0], KEYS[1], ("LANGFUSE_HOST", host)]))
+    }
+
+    #[test]
+    fn not_configured_is_silent() {
+        let t = Telemetry::init_from(env(&[]));
+        assert!(!t.enabled());
+        assert_eq!(t.problem(), None);
+    }
+
+    #[test]
+    fn host_without_scheme_is_a_problem() {
+        let t = init_with_host("localhost:3000");
+        assert!(!t.enabled());
+        assert!(!t.problem().unwrap().is_empty());
+    }
+
+    #[test]
+    fn https_host_is_a_problem() {
+        for host in ["https://h", "HTTPS://h"] {
+            let t = init_with_host(host);
+            assert!(!t.enabled(), "{host}");
+            assert!(
+                t.problem()
+                    .unwrap()
+                    .contains("https hosts aren't supported"),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn generation_fail_marks_error() {
+        let (exporter, t) = setup();
+        let turn = t.turn("x");
+        turn.generation(1, "m", || json!({})).fail("boom");
+        turn.finish(Outcome::Done);
+        let spans = exporter.get_finished_spans().unwrap();
+        let g = spans.iter().find(|s| s.name == "step 1").unwrap();
+        assert_eq!(attr(g, "langfuse.observation.level").unwrap(), "ERROR");
+        assert_eq!(
+            attr(g, "langfuse.observation.status_message").unwrap(),
+            "boom"
+        );
+        assert_eq!(g.status, Status::error("boom"));
+    }
+
+    #[test]
+    fn service_name_is_set() {
+        let r = resource();
+        let name = r.get(&opentelemetry::Key::new("service.name")).unwrap();
+        assert_eq!(name.as_str(), "agentalo");
     }
 
     #[test]

@@ -19,20 +19,24 @@ Langfuse is self-hosted locally and accepts OTLP over HTTP at
   `opentelemetry-otlp`), with no `tracing` layer in between.
 - Configuration is by environment variable: `LANGFUSE_PUBLIC_KEY`,
   `LANGFUSE_SECRET_KEY` and a host. Without the keys tracing is off and the
-  agent behaves as before. When on, the TUI shows `tracing to <host>`.
+  agent behaves as before. When on, the TUI shows `tracing to <host>`. If the
+  keys are set but tracing can't be used (see the host rule below), tracing
+  stays off and the TUI shows an error with the reason.
 - Span layout: one trace per user turn, grouped into a Langfuse session for
   the whole run. Under the turn span, one generation span per model call
   (input: messages and tools; output; model; token usage) and one tool span
-  per tool call, under the turn, after the step that requested it. A cancelled turn is
-  marked `WARNING`, other failures `ERROR`.
+  per tool call, under the turn, after the step that requested it. A
+  cancelled turn is marked `WARNING`, other failures `ERROR`. A model call
+  that fails is marked `ERROR` on its generation span too; a cancelled one is
+  left unmarked, since the turn already says so.
 - Full content is captured: prompts, tool definitions, model output, tool
   arguments (as the model sent them, even when invalid JSON) and tool
   results. This is a local, single-user setup, and the content is what makes
   the traces useful.
 - Only `http://` hosts are supported. The OTLP exporter is built without TLS
   on purpose, to keep the dependency tree small for a local Langfuse. An
-  `https://` host shows an error in the TUI at startup and no traces are
-  sent.
+  `https://` host (or one without a scheme) disables tracing at startup, so
+  nothing is serialized or queued, and the TUI shows an error saying why.
 
 ## Alternatives considered
 
@@ -52,6 +56,9 @@ Langfuse is self-hosted locally and accepts OTLP over HTTP at
   only symptom.
 - Quitting waits at most 2 seconds for the final flush.
 - Spans still open when the user quits mid-turn are lost.
+- The OTLP exporter also reads `OTEL_EXPORTER_OTLP_HEADERS` and
+  `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, which can override the Authorization
+  header if they are set globally for other tools.
 - No TLS, so hosted Langfuse over https needs the exporter rebuilt with a TLS
   feature.
 - Traces contain everything typed and every file the tools read. Don't point
