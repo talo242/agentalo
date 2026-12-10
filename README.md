@@ -35,7 +35,7 @@ https://openrouter.ai/keys.
 | y / n | approve or decline a bash command |
 | Esc, Ctrl-C | cancel the current turn (Ctrl-C when idle quits) |
 | PgUp/PgDn, ↑/↓, End | scroll the transcript |
-| `/model <name>` | switch model |
+| `/model <name>` | switch model (remembered for the profile) |
 | `/profile [name]` | switch profile, or list them |
 | `/login` | sign in to OpenRouter (saves the key to the Keychain) |
 | `/clear` | new conversation |
@@ -59,6 +59,11 @@ The built-in `openrouter` profile reads its key from the Keychain and falls
 back to `OPENROUTER_API_KEY`. A profile in the config file replaces the
 built-in one wholesale, so a custom `[profiles.openrouter]` must set
 `api_key_keychain = "openrouter"` itself to use the saved key.
+
+Each profile starts with the last model you used in it (`/model` or
+`--model`), not its configured `model`. agentalo keeps these in
+`~/.local/state/agentalo/state.toml` (or under `$XDG_STATE_HOME`). Delete
+the file to go back to the configured models.
 
 ### API keys
 
@@ -87,6 +92,7 @@ conversation.
 
 - `src/main.rs`: arguments, startup, terminal setup
 - `src/config.rs`: profiles and the config file
+- `src/state.rs`: the last model used in each profile, kept between sessions
 - `src/keychain.rs`: reads, saves and deletes the key in the macOS Keychain
 - `src/oauth.rs`: OpenRouter browser sign-in (OAuth with PKCE)
 - `src/llm.rs`: OpenAI-compatible streaming client (SSE parsing, putting tool calls back together)

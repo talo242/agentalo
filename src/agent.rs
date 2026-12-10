@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Profile;
 use crate::llm::{Cancelled, Client, Message, Usage};
+use crate::state::Store;
 use crate::telemetry::{Outcome, Telemetry, Turn};
 use crate::tools::{self, ToolOutput};
 use crate::{keychain, oauth};
@@ -98,10 +99,16 @@ pub struct Agent {
     messages: Vec<Message>,
     events: UnboundedSender<UiEvent>,
     telemetry: Telemetry,
+    store: Store,
 }
 
 impl Agent {
-    pub fn new(client: Client, events: UnboundedSender<UiEvent>, telemetry: Telemetry) -> Self {
+    pub fn new(
+        client: Client,
+        events: UnboundedSender<UiEvent>,
+        telemetry: Telemetry,
+        store: Store,
+    ) -> Self {
         Self {
             client,
             messages: vec![Message::System {
@@ -109,6 +116,7 @@ impl Agent {
             }],
             events,
             telemetry,
+            store,
         }
     }
 
@@ -132,12 +140,14 @@ impl Agent {
                     }
                     self.send(UiEvent::TurnDone);
                 }
-                Cmd::SetProfile(profile) => {
+                Cmd::SetProfile(mut profile) => {
+                    self.store.apply(&mut profile);
                     // Fetching the key can wait on Touch ID, so keep it off the async threads.
                     match tokio::task::spawn_blocking(move || Client::new(profile)).await {
                         Ok(Ok(client)) => {
                             self.client = client;
                             self.send_profile();
+                            self.remember_model();
                         }
                         Ok(Err(e)) => self.send(UiEvent::Error(format!("{e:#}"))),
                         Err(e) => {
@@ -157,6 +167,7 @@ impl Agent {
                 Cmd::SetModel(model) => {
                     self.client.profile.model = model;
                     self.send_profile();
+                    self.remember_model();
                 }
                 Cmd::Clear => self.messages.truncate(1),
             }
@@ -330,6 +341,14 @@ impl Agent {
             }
             Ok(Err(e)) => self.send(UiEvent::Error(format!("{e:#}"))),
             Err(e) => self.send(UiEvent::Error(format!("sign-in failed: {e}"))),
+        }
+    }
+
+    /// Save the model in use as this profile's last model.
+    fn remember_model(&self) {
+        let profile = &self.client.profile;
+        if let Err(e) = self.store.remember(&profile.name, &profile.model) {
+            self.send(UiEvent::Error(format!("could not save the model: {e:#}")));
         }
     }
 

@@ -4,6 +4,7 @@ mod config;
 mod keychain;
 mod llm;
 mod oauth;
+mod state;
 mod telemetry;
 mod tools;
 
@@ -14,6 +15,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use crate::agent::Agent;
 use crate::app::App;
 use crate::config::Config;
+use crate::state::Store;
 use crate::telemetry::Telemetry;
 
 const USAGE: &str = "\
@@ -76,8 +78,10 @@ async fn main() -> Result<()> {
     let config = Config::load()?;
     let profile_name = args.profile.as_deref().unwrap_or(&config.default_profile);
     let mut profile = config.profile(profile_name)?;
-    if let Some(model) = args.model {
-        profile.model = model;
+    let store = Store::default_location();
+    match args.model {
+        Some(model) => profile.model = model,
+        None => store.apply(&mut profile),
     }
     // Fails here, before the TUI starts, if the key can't be read. A profile
     // that only needs a sign-in still starts, so `/login` is reachable.
@@ -88,10 +92,15 @@ async fn main() -> Result<()> {
     if !client.signed_in() {
         let _ = event_tx.send(agent::not_signed_in_notice(&profile.name));
     }
+    if let Err(e) = store.remember(&profile.name, &profile.model) {
+        let _ = event_tx.send(agent::UiEvent::Error(format!(
+            "could not save the model: {e:#}"
+        )));
+    }
     let telemetry = Telemetry::init();
-    tokio::spawn(Agent::new(client, event_tx, telemetry.clone()).run(cmd_rx));
+    tokio::spawn(Agent::new(client, event_tx, telemetry.clone(), store.clone()).run(cmd_rx));
 
-    let mut app = App::new(config, &profile, cmd_tx);
+    let mut app = App::new(config, &profile, cmd_tx, store);
     let mut terminal = ratatui::init();
     let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
     let result = app::run(&mut terminal, &mut app, &mut event_rx).await;

@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Cmd, UiEvent};
 use crate::config::{Config, Profile};
+use crate::state::Store;
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 /// How many lines of each tool result the transcript shows.
@@ -45,6 +46,8 @@ enum Entry {
 
 pub struct App {
     config: Config,
+    /// Remembered models, shown by `/profile`.
+    store: Store,
     commands: UnboundedSender<Cmd>,
     entries: Vec<Entry>,
     input: String,
@@ -63,9 +66,15 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config: Config, profile: &Profile, commands: UnboundedSender<Cmd>) -> Self {
+    pub fn new(
+        config: Config,
+        profile: &Profile,
+        commands: UnboundedSender<Cmd>,
+        store: Store,
+    ) -> Self {
         let mut app = Self {
             config,
+            store,
             commands,
             entries: Vec::new(),
             input: String::new(),
@@ -203,7 +212,8 @@ impl App {
                     .values()
                     .map(|p| {
                         let marker = if p.name == self.profile { "*" } else { " " };
-                        format!("{marker} {:<12} {} · {}", p.name, p.model, p.base_url)
+                        let model = self.store.last_model(&p.name).unwrap_or(p.model.clone());
+                        format!("{marker} {:<12} {model} · {}", p.name, p.base_url)
                     })
                     .collect();
                 self.info(list.join("\n"));
