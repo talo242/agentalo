@@ -389,15 +389,20 @@ mod tests {
     fn tracing_notice_by_state() {
         assert!(tracing_notice(&Telemetry::disabled()).is_none());
 
-        let keys = |k: &str| match k {
-            "LANGFUSE_PUBLIC_KEY" | "LANGFUSE_SECRET_KEY" => Some("x".to_string()),
-            "LANGFUSE_HOST" => Some("https://h".to_string()),
-            _ => None,
+        let with_host = |host: &'static str| {
+            Telemetry::init_from(move |k: &str| match k {
+                "LANGFUSE_PUBLIC_KEY" | "LANGFUSE_SECRET_KEY" => Some("x".to_string()),
+                "LANGFUSE_HOST" => Some(host.to_string()),
+                _ => None,
+            })
         };
-        let bad = Telemetry::init_from(keys);
         assert!(matches!(
-            tracing_notice(&bad),
-            Some(UiEvent::Error(m)) if m.starts_with("tracing: https hosts aren't supported")
+            tracing_notice(&with_host("https://h")),
+            Some(UiEvent::Info(m)) if m == "tracing to https://h"
+        ));
+        assert!(matches!(
+            tracing_notice(&with_host("ftp://h")),
+            Some(UiEvent::Error(m)) if m.starts_with("tracing: LANGFUSE_HOST must start with")
         ));
     }
 }

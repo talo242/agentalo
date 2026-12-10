@@ -10,8 +10,8 @@ model calls, tool calls) and how OpenTelemetry works underneath. The second
 goal is debugging, to see exactly what was sent to the model and what came
 back when a turn goes wrong.
 
-Langfuse is self-hosted locally and accepts OTLP over HTTP at
-`/api/public/otel`.
+Langfuse (hosted Langfuse Cloud, or a self-hosted instance) accepts OTLP over
+HTTP at `/api/public/otel`.
 
 ## Decision
 
@@ -31,12 +31,12 @@ Langfuse is self-hosted locally and accepts OTLP over HTTP at
   left unmarked, since the turn already says so.
 - Full content is captured: prompts, tool definitions, model output, tool
   arguments (as the model sent them, even when invalid JSON) and tool
-  results. This is a local, single-user setup, and the content is what makes
-  the traces useful.
-- Only `http://` hosts are supported. The OTLP exporter is built without TLS
-  on purpose, to keep the dependency tree small for a local Langfuse. An
-  `https://` host (or one without a scheme) disables tracing at startup, so
-  nothing is serialized or queued, and the TUI shows an error saying why.
+  results. This is a single-user setup, and the content is what makes the
+  traces useful.
+- `http://` and `https://` hosts are supported; the exporter uses rustls for
+  TLS, so hosted Langfuse works. A host with any other scheme, or none,
+  disables tracing at startup, so nothing is serialized or queued, and the
+  TUI shows an error saying why.
 
 ## Alternatives considered
 
@@ -46,8 +46,8 @@ Langfuse is self-hosted locally and accepts OTLP over HTTP at
 - **Langfuse ingestion API:** a proprietary REST format, replaced upstream by
   OTLP, and it teaches nothing portable.
 - **OpenRouter broadcast:** OpenRouter can forward traces to Langfuse, but it
-  runs in the cloud and can't reach a Langfuse on localhost. It also only
-  sees model calls, not turns or tools.
+  only sees model calls, not turns or tools, can't reach a Langfuse on
+  localhost, and only works for the OpenRouter profile.
 
 ## Consequences
 
@@ -59,7 +59,7 @@ Langfuse is self-hosted locally and accepts OTLP over HTTP at
 - The OTLP exporter also reads `OTEL_EXPORTER_OTLP_HEADERS` and
   `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, which can override the Authorization
   header if they are set globally for other tools.
-- No TLS, so hosted Langfuse over https needs the exporter rebuilt with a TLS
-  feature.
-- Traces contain everything typed and every file the tools read. Don't point
-  this at a shared Langfuse.
+- TLS adds rustls (with aws-lc-rs) to the build.
+- Traces contain everything typed and every file the tools read. With hosted
+  Langfuse that content leaves the machine and is stored in the Langfuse
+  project; don't point this at a project shared with others.

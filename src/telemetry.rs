@@ -101,12 +101,9 @@ impl Telemetry {
     fn from_config(config: ExportConfig) -> Result<Telemetry, String> {
         let scheme_end = config.host.find("://").unwrap_or(0);
         let scheme = config.host[..scheme_end].to_ascii_lowercase();
-        if scheme == "https" {
-            return Err("https hosts aren't supported; traces will not be sent".into());
-        }
-        if scheme != "http" {
+        if scheme != "http" && scheme != "https" {
             return Err(format!(
-                "LANGFUSE_HOST must start with http:// (got {}); traces will not be sent",
+                "LANGFUSE_HOST must start with http:// or https:// (got {}); traces will not be sent",
                 config.host
             ));
         }
@@ -415,16 +412,11 @@ mod tests {
     }
 
     #[test]
-    fn https_host_is_a_problem() {
-        for host in ["https://h", "HTTPS://h"] {
+    fn https_host_is_enabled() {
+        for host in ["https://cloud.langfuse.com", "HTTPS://h"] {
             let t = init_with_host(host);
-            assert!(!t.enabled(), "{host}");
-            assert!(
-                t.problem()
-                    .unwrap()
-                    .contains("https hosts aren't supported"),
-                "{host}"
-            );
+            assert!(t.enabled(), "{host}: {:?}", t.problem());
+            assert_eq!(t.problem(), None, "{host}");
         }
     }
 
