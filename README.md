@@ -102,6 +102,9 @@ conversation.
 
 To add a tool, add its schema in `tools::definitions()` and a branch in `tools::execute()`.
 
+[docs/architecture.md](docs/architecture.md) explains, with diagrams, how the
+agent loop, the tools and the conversation history work.
+
 ## Development
 
 A pre-commit hook checks formatting (`cargo fmt --check`) and lints
