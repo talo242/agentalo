@@ -106,3 +106,7 @@ git config core.hooksPath .githooks
 ```
 
 If it fails on formatting, run `cargo fmt` and stage the result.
+
+CI (`.github/workflows/ci.yml`) runs the same checks plus `cargo test` on
+every pull request and every push to `main`, with `--locked` so an outdated
+`Cargo.lock` fails the build.
