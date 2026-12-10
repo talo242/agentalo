@@ -84,3 +84,14 @@ conversation.
 - `src/app.rs`: the TUI
 
 To add a tool, add its schema in `tools::definitions()` and a branch in `tools::execute()`.
+
+## Development
+
+A pre-commit hook checks formatting (`cargo fmt --check`) and lints
+(`cargo clippy --all-targets -- -D warnings`). Turn it on once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+If it fails on formatting, run `cargo fmt` and stage the result.
