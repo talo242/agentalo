@@ -402,7 +402,7 @@ mod tests {
         ));
         assert!(matches!(
             tracing_notice(&with_host("ftp://h")),
-            Some(UiEvent::Error(m)) if m.starts_with("tracing: LANGFUSE_HOST must start with")
+            Some(UiEvent::Error(m)) if m.starts_with("tracing: LANGFUSE_BASE_URL must start with")
         ));
     }
 }

@@ -34,7 +34,10 @@ pub fn config_from(env: impl Fn(&str) -> Option<String>) -> Option<ExportConfig>
     let get = |k: &str| env(k).filter(|v| !v.is_empty());
     let public = get("LANGFUSE_PUBLIC_KEY")?;
     let secret = get("LANGFUSE_SECRET_KEY")?;
-    let host = get("LANGFUSE_HOST").unwrap_or_else(|| DEFAULT_HOST.to_string());
+    // LANGFUSE_BASE_URL is the name Langfuse uses now; LANGFUSE_HOST is the older one.
+    let host = get("LANGFUSE_BASE_URL")
+        .or_else(|| get("LANGFUSE_HOST"))
+        .unwrap_or_else(|| DEFAULT_HOST.to_string());
     let host = host.trim_end_matches('/').to_string();
     Some(ExportConfig {
         endpoint: format!("{host}/api/public/otel/v1/traces"),
@@ -103,7 +106,7 @@ impl Telemetry {
         let scheme = config.host[..scheme_end].to_ascii_lowercase();
         if scheme != "http" && scheme != "https" {
             return Err(format!(
-                "LANGFUSE_HOST must start with http:// or https:// (got {}); traces will not be sent",
+                "LANGFUSE_BASE_URL must start with http:// or https:// (got {}); traces will not be sent",
                 config.host
             ));
         }
@@ -389,6 +392,18 @@ mod tests {
         let c = config_from(env(&[keys[0], keys[1], ("LANGFUSE_HOST", "http://h:1/")])).unwrap();
         assert_eq!(c.host, "http://h:1");
         assert_eq!(c.endpoint, "http://h:1/api/public/otel/v1/traces");
+    }
+
+    #[test]
+    fn base_url_is_read_and_wins_over_host() {
+        let keys = [("LANGFUSE_PUBLIC_KEY", "pk"), ("LANGFUSE_SECRET_KEY", "sk")];
+        let base = ("LANGFUSE_BASE_URL", "https://cloud.langfuse.com");
+        let c = config_from(env(&[keys[0], keys[1], base])).unwrap();
+        assert_eq!(c.host, "https://cloud.langfuse.com");
+
+        let old = ("LANGFUSE_HOST", "http://h:1");
+        let c = config_from(env(&[keys[0], keys[1], base, old])).unwrap();
+        assert_eq!(c.host, "https://cloud.langfuse.com");
     }
 
     const KEYS: [(&str, &str); 2] = [("LANGFUSE_PUBLIC_KEY", "pk"), ("LANGFUSE_SECRET_KEY", "sk")];

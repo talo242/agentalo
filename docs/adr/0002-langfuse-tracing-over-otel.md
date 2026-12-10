@@ -18,7 +18,9 @@ HTTP at `/api/public/otel`.
 - Use the OpenTelemetry crates directly (`opentelemetry`, `opentelemetry_sdk`,
   `opentelemetry-otlp`), with no `tracing` layer in between.
 - Configuration is by environment variable: `LANGFUSE_PUBLIC_KEY`,
-  `LANGFUSE_SECRET_KEY` and a host. Without the keys tracing is off and the
+  `LANGFUSE_SECRET_KEY` and the host in `LANGFUSE_BASE_URL` (Langfuse's
+  current name; `LANGFUSE_HOST` is read as a fallback, default
+  `http://localhost:3000`). Without the keys tracing is off and the
   agent behaves as before. When on, the TUI shows `tracing to <host>`. If the
   keys are set but tracing can't be used (see the host rule below), tracing
   stays off and the TUI shows an error with the reason.
