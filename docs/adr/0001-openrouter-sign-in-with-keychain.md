@@ -48,4 +48,4 @@ OpenRouter's OAuth is a PKCE flow that ends in a regular, long-lived API key
   Every bash command needs user approval, so this is the same exposure
   `op read` had.
 - `/login` occupies the agent loop while waiting for the browser (up to
-  5 minutes); messages queue meanwhile.
+  5 minutes); Esc cancels it. The key exchange times out after 30 seconds.
