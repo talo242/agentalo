@@ -39,7 +39,7 @@ flowchart LR
     Agent -- "UiEvent: deltas, ToolCall, ToolResult, Approval, Usage, TurnDone" --> App
     LLM -- "AssistantDelta / ReasoningDelta" --> App
     Tools -- "Approval { oneshot reply }" --> App
-    LLM <-->|HTTPS + SSE| Provider[(Ollama / OpenRouter / ...)]
+    LLM <-->|HTTPS + SSE| Provider[(OpenRouter / ...)]
     Tel -.->|OTLP over HTTP, batched| Langfuse[(Langfuse)]
     Store -.-> File[(state.toml)]
 ```
@@ -314,8 +314,8 @@ flowchart TD
 ## 7. Profiles, models and what's remembered
 
 A profile (`config.rs`) is a base URL, a model and a way to get the API key.
-`ollama` and `openrouter` are built in; the config file can add or replace
-profiles and set `default_profile`.
+`openrouter` is built in and is the default; the config file can add
+profiles, replace `openrouter`, and set `default_profile`.
 
 Each profile also has a remembered model: the last one you used in it, kept
 in `$XDG_STATE_HOME/agentalo/state.toml` (default
@@ -324,7 +324,6 @@ in `$XDG_STATE_HOME/agentalo/state.toml` (default
 ```toml
 [last_model]
 openrouter = "anthropic/claude-sonnet-4"
-ollama = "qwen3:8b"
 ```
 
 Which model a profile starts with:

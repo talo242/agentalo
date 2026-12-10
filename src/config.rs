@@ -1,7 +1,7 @@
 //! Profiles: which OpenAI-compatible server to talk to, and with which model.
 //!
-//! Two profiles are built in (`ollama` and `openrouter`). A config file can add
-//! profiles, replace the built-in ones, or change the default. It is the first
+//! One profile is built in (`openrouter`). A config file can add profiles,
+//! replace the built-in one, or change the default. It is the first
 //! of `$AGENTALO_CONFIG`, `./agentalo.toml` and `~/.config/agentalo/config.toml`.
 
 use std::collections::BTreeMap;
@@ -17,7 +17,7 @@ pub struct Profile {
     /// Filled in from the table key when the config is loaded.
     #[serde(skip)]
     pub name: String,
-    /// Base URL of an OpenAI-compatible API, e.g. `http://localhost:11434/v1`.
+    /// Base URL of an OpenAI-compatible API, e.g. `https://openrouter.ai/api/v1`.
     pub base_url: String,
     pub model: String,
     /// A shell command that prints the API key, e.g.
@@ -138,34 +138,21 @@ pub struct Config {
 }
 
 fn default_profile() -> String {
-    "ollama".into()
+    "openrouter".into()
 }
 
-fn builtin_profiles() -> [(&'static str, Profile); 2] {
-    [
-        (
-            "ollama",
-            Profile {
-                name: String::new(),
-                base_url: "http://localhost:11434/v1".into(),
-                model: "qwen3:4b".into(),
-                api_key_cmd: None,
-                api_key_env: None,
-                api_key_keychain: None,
-            },
-        ),
-        (
-            "openrouter",
-            Profile {
-                name: String::new(),
-                base_url: "https://openrouter.ai/api/v1".into(),
-                model: "qwen/qwen3-coder".into(),
-                api_key_cmd: None,
-                api_key_env: Some("OPENROUTER_API_KEY".into()),
-                api_key_keychain: Some("openrouter".into()),
-            },
-        ),
-    ]
+fn builtin_profiles() -> [(&'static str, Profile); 1] {
+    [(
+        "openrouter",
+        Profile {
+            name: String::new(),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            model: "qwen/qwen3-coder".into(),
+            api_key_cmd: None,
+            api_key_env: Some("OPENROUTER_API_KEY".into()),
+            api_key_keychain: Some("openrouter".into()),
+        },
+    )]
 }
 
 impl Config {
@@ -314,5 +301,12 @@ mod tests {
         let p = &c.profiles["openrouter"];
         assert_eq!(p.api_key_keychain.as_deref(), Some("openrouter"));
         assert_eq!(p.api_key_env.as_deref(), Some("OPENROUTER_API_KEY"));
+    }
+
+    #[test]
+    fn openrouter_is_the_only_builtin_and_the_default() {
+        let c = Config::load_from_str("").unwrap();
+        assert_eq!(c.default_profile, "openrouter");
+        assert_eq!(c.profiles.keys().collect::<Vec<_>>(), ["openrouter"]);
     }
 }

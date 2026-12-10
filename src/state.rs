@@ -118,7 +118,7 @@ mod tests {
     fn profile(name: &str, model: &str) -> Profile {
         let mut p = crate::config::Config::load_from_str("")
             .unwrap()
-            .profile("ollama")
+            .profile("openrouter")
             .unwrap();
         p.name = name.into();
         p.model = model.into();
@@ -131,17 +131,17 @@ mod tests {
         store.remember("openrouter", "a/b").unwrap();
         assert!(path.exists());
         assert_eq!(store.last_model("openrouter").as_deref(), Some("a/b"));
-        assert_eq!(store.last_model("ollama"), None);
+        assert_eq!(store.last_model("local"), None);
     }
 
     #[test]
     fn remember_keeps_other_profiles() {
         let (store, _) = store("others");
         store.remember("openrouter", "a/b").unwrap();
-        store.remember("ollama", "qwen3:8b").unwrap();
+        store.remember("local", "qwen3:8b").unwrap();
         store.remember("openrouter", "c/d").unwrap();
         assert_eq!(store.last_model("openrouter").as_deref(), Some("c/d"));
-        assert_eq!(store.last_model("ollama").as_deref(), Some("qwen3:8b"));
+        assert_eq!(store.last_model("local").as_deref(), Some("qwen3:8b"));
     }
 
     #[test]
@@ -163,8 +163,8 @@ mod tests {
     #[test]
     fn apply_overrides_configured_model() {
         let (store, _) = store("apply");
-        store.remember("ollama", "qwen3:8b").unwrap();
-        let mut p = profile("ollama", "qwen3:4b");
+        store.remember("local", "qwen3:8b").unwrap();
+        let mut p = profile("local", "qwen3:4b");
         store.apply(&mut p);
         assert_eq!(p.model, "qwen3:8b");
     }
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn apply_keeps_configured_without_memory() {
         let (store, _) = store("apply-none");
-        let mut p = profile("ollama", "qwen3:4b");
+        let mut p = profile("local", "qwen3:4b");
         store.apply(&mut p);
         assert_eq!(p.model, "qwen3:4b");
     }
@@ -180,8 +180,8 @@ mod tests {
     #[test]
     fn pathless_store_is_inert() {
         let store = Store { path: None };
-        store.remember("ollama", "x").unwrap();
-        assert_eq!(store.last_model("ollama"), None);
+        store.remember("local", "x").unwrap();
+        assert_eq!(store.last_model("local"), None);
     }
 
     #[test]
