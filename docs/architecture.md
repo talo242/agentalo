@@ -13,6 +13,8 @@ page explains how those pieces fit together, using the code as it is today.
 | `src/tools.rs` | Tool schemas and tool execution (`read_file`, `bash`) |
 | `src/config.rs` | Profiles (base URL, model, where the API key comes from) |
 | `src/oauth.rs`, `src/keychain.rs` | OpenRouter sign-in and key storage ([ADR 1](adr/0001-openrouter-sign-in-with-keychain.md)) |
+| `src/state.rs` | The last model used in each profile, kept between sessions |
+| `src/telemetry.rs` | Optional tracing to Langfuse over OpenTelemetry ([ADR 2](adr/0002-langfuse-tracing-over-otel.md)) |
 
 ## 1. Two tasks, two channels
 
@@ -29,6 +31,8 @@ flowchart LR
     subgraph AG["Agent task (agent.rs)"]
         Agent -->|stream_chat| LLM[llm::Client]
         Agent -->|execute| Tools[tools.rs]
+        Agent -.->|spans| Tel[telemetry.rs]
+        Agent -.->|last model| Store[state.rs]
     end
 
     App -- "Cmd: User, SetModel, SetProfile, Login, Clear" --> Agent
@@ -36,7 +40,12 @@ flowchart LR
     LLM -- "AssistantDelta / ReasoningDelta" --> App
     Tools -- "Approval { oneshot reply }" --> App
     LLM <-->|HTTPS + SSE| Provider[(Ollama / OpenRouter / ...)]
+    Tel -.->|OTLP over HTTP, batched| Langfuse[(Langfuse)]
+    Store -.-> File[(state.toml)]
 ```
+
+The dotted parts are side effects: tracing (section 6) and the remembered
+model (section 7). Neither can stop a turn or stop agentalo from starting.
 
 - `Cmd` (UI → agent) and `UiEvent` (agent → UI) are both defined in
   `agent.rs`.
@@ -196,9 +205,10 @@ Consequences:
   `entries` for display, built from events. The agent's `messages` is what
   the model sees. They can disagree; for example, errors and info lines exist
   only in the UI.
-- **Nothing is saved to disk.** Quitting loses the conversation. The system
-  prompt, including the working directory, is built once when the agent
-  starts.
+- **The conversation is not saved to disk.** Quitting loses it. The only
+  thing kept between sessions is the last model of each profile
+  (section 7). The system prompt, including the working directory, is built
+  once when the agent starts.
 
 ## 4. How tools are plugged in
 
@@ -256,3 +266,92 @@ What the two tools do to stay safe and useful:
 
 The UI shows text as it arrives, but the agent loop works only with the
 finished `AssistantTurn`. No tool runs until the whole reply is in.
+
+## 6. Tracing
+
+When `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set, `telemetry.rs`
+sends OpenTelemetry spans to Langfuse (`LANGFUSE_BASE_URL`, default
+`http://localhost:3000`). Without them every tracing call is a no-op: the
+`Telemetry` handle holds `None`, and `Turn`, `Generation` and `ToolSpan` do
+nothing. The agent code is the same either way. Why it's built this way is in
+[ADR 2](adr/0002-langfuse-tracing-over-otel.md).
+
+The spans follow the turn from section 2:
+
+```mermaid
+flowchart TD
+    Session["Langfuse session<br/>(one per agentalo run)"] --> T1["trace: turn<br/>input: your message · output: final reply"]
+    Session --> T2["trace: turn ..."]
+    T1 --> G1["generation: step 1<br/>model, full request, reply, tokens, cost"]
+    T1 --> B["tool: bash<br/>arguments, result"]
+    B --> AP["approval<br/>approved / declined, time waited"]
+    T1 --> G2["generation: step 2"]
+```
+
+| Span | Opened by | Ends |
+|---|---|---|
+| `turn` (a trace) | `Cmd::User` in `Agent::run`: `telemetry.turn(&text)` | `turn.finish(outcome)` after `repair_history` |
+| `step N` (generation) | each loop step in `run_turn`, before `stream_chat` | `finish(&AssistantTurn)`, or `fail` on an error |
+| tool name (tool) | each tool call, `trace.tool(name, raw_args)` | `finish(&ToolOutput)` |
+| `approval` | `ToolSpan::finish`, from the times in `ToolOutput.approval` | when you answered |
+
+- **The generation input is the whole request** (`Client::request_body`):
+  the same messages and tool schemas the provider gets. Section 3's growing
+  history is visible step by step.
+- **The request body is built only when tracing is on.** `generation` takes
+  a closure, so a disabled trace never serializes the history.
+- **Outcomes map to levels.** A finished turn is `DEFAULT`, a cancelled turn
+  or one stopped after 25 steps is `WARNING`, and an error is `ERROR`. A
+  declined bash command is `WARNING` on its tool span: your choice, not a
+  failure.
+- **The approval wait is its own span**, so a `bash` span that took 30
+  seconds shows how much of that was you deciding and how much was the
+  command.
+- **Export happens in the background** in batches. Export failures are never
+  printed, so they can't draw over the TUI; a missing trace is the only
+  symptom. Quitting waits up to 2 seconds for the last batch.
+
+## 7. Profiles, models and what's remembered
+
+A profile (`config.rs`) is a base URL, a model and a way to get the API key.
+`ollama` and `openrouter` are built in; the config file can add or replace
+profiles and set `default_profile`.
+
+Each profile also has a remembered model: the last one you used in it, kept
+in `$XDG_STATE_HOME/agentalo/state.toml` (default
+`~/.local/state/agentalo/state.toml`) by `state::Store`:
+
+```toml
+[last_model]
+openrouter = "anthropic/claude-sonnet-4"
+ollama = "qwen3:8b"
+```
+
+Which model a profile starts with:
+
+```mermaid
+flowchart TD
+    Start(["launch, or /profile name"]) --> Flag{"--model given?<br/>(launch only)"}
+    Flag -- yes --> UseFlag[use it]
+    Flag -- no --> Mem{"remembered model<br/>for this profile?"}
+    Mem -- yes --> UseMem[use it]
+    Mem -- no --> UseCfg["use the profile's configured model"]
+    UseFlag --> Save["save it as the profile's last model"]
+    UseMem --> Save
+    UseCfg --> Save
+```
+
+- **It is saved as soon as it's in use:** at launch in `main`, and in the
+  agent after `/model` and after a successful `/profile`
+  (`Agent::remember_model`). A crash doesn't lose it.
+- **Only the model is remembered, not the profile.** `--profile` or
+  `default_profile` still picks the profile.
+- **The remembered model wins over the config.** Changing `model` in the
+  config has no effect on a profile that already has a remembered model.
+  `/model <name>` or deleting `state.toml` resets it.
+- **The state file can never stop agentalo.** A missing or unparseable file
+  means nothing is remembered. A failed write shows an error line and the
+  session carries on. Writes go to a temporary file that is renamed over
+  the old one, so a crash can't leave half a file.
+- `/profile` with no name lists every profile with the model it would use,
+  remembered or configured.
