@@ -17,6 +17,7 @@ use tokio::net::TcpListener;
 const AUTH_URL: &str = "https://openrouter.ai/auth";
 const EXCHANGE_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REQUEST: usize = 8 * 1024;
 
 #[derive(Debug)]
@@ -105,7 +106,13 @@ async fn wait_for_callback(
                 .accept()
                 .await
                 .context("accepting callback connection")?;
-            let cb = match read_target(&mut stream).await {
+            // A browser may open a connection and send nothing; don't let it
+            // block the real callback behind it.
+            let target = tokio::time::timeout(CONNECTION_READ_TIMEOUT, read_target(&mut stream))
+                .await
+                .ok()
+                .flatten();
+            let cb = match target {
                 Some(t) => parse_callback(&t, state),
                 None => Callback::NotOurs,
             };
@@ -250,5 +257,25 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_callback_survives_silent_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            wait_for_callback(listener, "ST", Duration::from_secs(10)).await
+        });
+        // A browser preconnect: open, send nothing, stay open.
+        let _silent = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let ok = reqwest::get(format!(
+            "http://127.0.0.1:{port}/callback?code=abc&state=ST"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(ok.status(), 200);
+        assert_eq!(task.await.unwrap().unwrap(), "abc");
     }
 }
