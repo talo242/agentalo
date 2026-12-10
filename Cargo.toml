@@ -1,0 +1,16 @@
+[package]
+name = "agentalo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+crossterm = { version = "0.28", features = ["event-stream"] }
+futures = "0.3"
+ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs", "time", "sync"] }
+tokio-util = "0.7"
+toml = "0.8"

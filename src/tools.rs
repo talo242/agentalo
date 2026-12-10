@@ -1,0 +1,274 @@
+//! The tools the model can call. Each tool is a JSON schema in `definitions()`
+//! plus a branch in `execute()`.
+
+use std::fmt::Write as _;
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::Result;
+use serde_json::{json, Value};
+use tokio::process::Command;
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::UiEvent;
+use crate::llm::Cancelled;
+
+/// The most output one tool result can send back to the model.
+const MAX_OUTPUT_BYTES: usize = 30_000;
+const BASH_TIMEOUT: Duration = Duration::from_secs(120);
+const READ_DEFAULT_LIMIT: usize = 400;
+const READ_MAX_LINE_CHARS: usize = 500;
+
+pub struct ToolOutput {
+    pub text: String,
+    pub is_error: bool,
+}
+
+impl ToolOutput {
+    fn ok(text: impl Into<String>) -> Self {
+        Self { text: text.into(), is_error: false }
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
+        Self { text: text.into(), is_error: true }
+    }
+}
+
+pub fn definitions() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a UTF-8 text file. Returns numbered lines. Use offset and limit to page through long files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path, absolute or relative to the working directory." },
+                        "offset": { "type": "integer", "description": "First line to read, counted from 1. Default 1." },
+                        "limit": { "type": "integer", "description": "Maximum number of lines. Default 400." }
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": "Run a shell command in the working directory and return its output and exit code. The user must approve every command. Do not run interactive programs.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "The command to run with sh -c." }
+                    },
+                    "required": ["command"]
+                }
+            }
+        }
+    ])
+}
+
+/// One-line description of a call, for the transcript.
+pub fn summarize(name: &str, args: &Value) -> String {
+    match name {
+        "bash" => args["command"].as_str().unwrap_or("").to_owned(),
+        "read_file" => {
+            let path = args["path"].as_str().unwrap_or("");
+            match args["offset"].as_u64() {
+                Some(offset) => format!("{path} (from line {offset})"),
+                None => path.to_owned(),
+            }
+        }
+        _ => args.to_string(),
+    }
+}
+
+/// Runs a tool. Tool failures come back as `ToolOutput::error` so the model can
+/// see them and react; `Err` is only returned when the user cancels.
+pub async fn execute(
+    name: &str,
+    args: &Value,
+    events: &UnboundedSender<UiEvent>,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput> {
+    match name {
+        "read_file" => Ok(read_file(args).await),
+        "bash" => bash(args, events, cancel).await,
+        other => Ok(ToolOutput::error(format!(
+            "error: unknown tool '{other}'. Available tools: read_file, bash"
+        ))),
+    }
+}
+
+async fn read_file(args: &Value) -> ToolOutput {
+    let Some(path) = args["path"].as_str() else {
+        return ToolOutput::error("error: missing required string argument 'path'");
+    };
+    let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
+    let limit = args["limit"].as_u64().map_or(READ_DEFAULT_LIMIT, |l| l.max(1) as usize);
+
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(e) => return ToolOutput::error(format!("error: could not read {path}: {e}")),
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return ToolOutput::error(format!("error: {path} is not UTF-8 text"));
+    };
+
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return ToolOutput::ok("(empty file)");
+    }
+    if offset > total {
+        return ToolOutput::error(format!("error: offset {offset} is past the end ({total} lines)"));
+    }
+
+    let mut out = String::new();
+    let end = (offset - 1 + limit).min(total);
+    for (i, line) in lines.iter().enumerate().take(end).skip(offset - 1) {
+        let line: String = line.chars().take(READ_MAX_LINE_CHARS).collect();
+        let _ = writeln!(out, "{:>6}\t{line}", i + 1);
+    }
+    if end < total {
+        let _ = write!(out, "… showing lines {offset}-{end} of {total}; use offset to read more");
+    }
+    ToolOutput::ok(truncate(&out, MAX_OUTPUT_BYTES))
+}
+
+async fn bash(
+    args: &Value,
+    events: &UnboundedSender<UiEvent>,
+    cancel: &CancellationToken,
+) -> Result<ToolOutput> {
+    let Some(command) = args["command"].as_str() else {
+        return Ok(ToolOutput::error("error: missing required string argument 'command'"));
+    };
+
+    // Ask the user before running anything.
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let _ = events.send(UiEvent::Approval { reply: reply_tx });
+    let approved = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(Cancelled.into()),
+        reply = reply_rx => reply.unwrap_or(false),
+    };
+    if !approved {
+        return Ok(ToolOutput::error("The user declined to run this command."));
+    }
+
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // Don't hand secrets to commands the model wrote: it could print them into
+    // the conversation, which is sent to the provider.
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(is_secret_var) {
+            cmd.env_remove(&name);
+        }
+    }
+    let child = cmd.spawn();
+    let child = match child {
+        Ok(child) => child,
+        Err(e) => return Ok(ToolOutput::error(format!("error: could not start sh: {e}"))),
+    };
+
+    // Dropping the future on cancel or timeout drops the child, which kills it.
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(Cancelled.into()),
+        r = tokio::time::timeout(BASH_TIMEOUT, child.wait_with_output()) => r,
+    };
+    let output = match result {
+        Err(_) => {
+            return Ok(ToolOutput::error(format!(
+                "error: the command timed out after {}s and was killed",
+                BASH_TIMEOUT.as_secs()
+            )))
+        }
+        Ok(Err(e)) => return Ok(ToolOutput::error(format!("error: {e}"))),
+        Ok(Ok(output)) => output,
+    };
+
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("[stderr]\n");
+        text.push_str(&stderr);
+    }
+    match output.status.code() {
+        Some(0) => {}
+        Some(code) => {
+            let _ = write!(text, "\n[exit code {code}]");
+        }
+        None => text.push_str("\n[killed by a signal]"),
+    }
+    if text.trim().is_empty() {
+        text = "(no output)".into();
+    }
+    Ok(ToolOutput { text: truncate(&text, MAX_OUTPUT_BYTES), is_error: !output.status.success() })
+}
+
+/// Environment variables that look like credentials, including 1Password CLI
+/// sessions (`OP_SESSION_*`, `OP_SERVICE_ACCOUNT_TOKEN`).
+fn is_secret_var(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.starts_with("OP_")
+        || ["API_KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
+            .iter()
+            .any(|part| name.contains(part))
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… [output truncated: {} more bytes]", &s[..end], s.len() - end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    #[test]
+    fn recognizes_secret_variables() {
+        for name in ["OPENROUTER_API_KEY", "GITHUB_TOKEN", "OP_SESSION_my", "aws_secret_access_key"] {
+            assert!(is_secret_var(name), "{name}");
+        }
+        for name in ["PATH", "HOME", "LANG", "TERM"] {
+            assert!(!is_secret_var(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_does_not_see_secrets() {
+        // SAFETY: no other test reads or writes this variable.
+        unsafe { std::env::set_var("AGENTALO_TEST_API_KEY", "sk-should-not-leak") };
+        let (tx, mut rx) = unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                if let UiEvent::Approval { reply } = event {
+                    let _ = reply.send(true);
+                }
+            }
+        });
+        let args = json!({ "command": "env" });
+        let output = bash(&args, &tx, &CancellationToken::new()).await.unwrap();
+        assert!(output.text.contains("PATH="));
+        assert!(!output.text.contains("sk-should-not-leak"));
+    }
+}

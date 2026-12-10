@@ -1,0 +1,192 @@
+//! The agent loop. Runs as its own task: it receives commands from the UI and
+//! sends back events. One user message becomes a "turn": call the model, run the
+//! tools it asks for, send the results back, and repeat until it stops calling tools.
+
+use std::collections::HashSet;
+
+use anyhow::{bail, Result};
+use serde_json::Value;
+use tokio::sync::{
+    mpsc::{UnboundedReceiver, UnboundedSender},
+    oneshot,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::Profile;
+use crate::llm::{Cancelled, Client, Message, Usage};
+use crate::tools::{self, ToolOutput};
+
+/// Stops a turn in which the model keeps calling tools without finishing.
+const MAX_STEPS: usize = 25;
+
+/// From the UI to the agent.
+pub enum Cmd {
+    User { text: String, cancel: CancellationToken },
+    SetProfile(Profile),
+    SetModel(String),
+    Clear,
+}
+
+/// From the agent to the UI.
+pub enum UiEvent {
+    AssistantDelta(String),
+    ReasoningDelta(String),
+    ToolCall { name: String, summary: String },
+    ToolResult { text: String, is_error: bool },
+    /// A bash command is waiting for the user's yes or no.
+    Approval { reply: oneshot::Sender<bool> },
+    Usage(Usage),
+    ProfileChanged { name: String, model: String },
+    Info(String),
+    Error(String),
+    TurnDone,
+}
+
+pub struct Agent {
+    client: Client,
+    messages: Vec<Message>,
+    events: UnboundedSender<UiEvent>,
+}
+
+impl Agent {
+    pub fn new(client: Client, events: UnboundedSender<UiEvent>) -> Self {
+        Self { client, messages: vec![Message::System { content: system_prompt() }], events }
+    }
+
+    pub async fn run(mut self, mut commands: UnboundedReceiver<Cmd>) {
+        while let Some(cmd) = commands.recv().await {
+            match cmd {
+                Cmd::User { text, cancel } => {
+                    let result = self.run_turn(text, &cancel).await;
+                    self.repair_history();
+                    match result {
+                        Ok(()) => {}
+                        Err(e) if e.is::<Cancelled>() => self.send(UiEvent::Info("cancelled".into())),
+                        Err(e) => self.send(UiEvent::Error(format!("{e:#}"))),
+                    }
+                    self.send(UiEvent::TurnDone);
+                }
+                Cmd::SetProfile(profile) => {
+                    // Fetching the key can wait on Touch ID, so keep it off the async threads.
+                    match tokio::task::spawn_blocking(move || Client::new(profile)).await {
+                        Ok(Ok(client)) => {
+                            self.client = client;
+                            self.send_profile();
+                        }
+                        Ok(Err(e)) => self.send(UiEvent::Error(format!("{e:#}"))),
+                        Err(e) => self.send(UiEvent::Error(format!("switching profile failed: {e}"))),
+                    }
+                }
+                Cmd::SetModel(model) => {
+                    self.client.profile.model = model;
+                    self.send_profile();
+                }
+                Cmd::Clear => self.messages.truncate(1),
+            }
+        }
+    }
+
+    async fn run_turn(&mut self, text: String, cancel: &CancellationToken) -> Result<()> {
+        self.messages.push(Message::User { content: text });
+        let tool_defs = tools::definitions();
+
+        for _ in 0..MAX_STEPS {
+            let turn = self.client.stream_chat(&self.messages, &tool_defs, &self.events, cancel).await?;
+            if let Some(usage) = turn.usage {
+                self.send(UiEvent::Usage(usage));
+            }
+
+            // Small models often produce broken JSON. Tell the model so it can try
+            // again, and keep `{}` in the history: some servers reject the whole
+            // conversation if a past call has invalid arguments.
+            let parsed: Vec<Result<Value, String>> = turn
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    serde_json::from_str(&call.function.arguments).map_err(|e| {
+                        format!("error: the arguments are not valid JSON ({e}): {}", call.function.arguments)
+                    })
+                })
+                .collect();
+            let mut calls = turn.tool_calls;
+            for (call, args) in calls.iter_mut().zip(&parsed) {
+                if args.is_err() {
+                    call.function.arguments = "{}".into();
+                }
+            }
+
+            self.messages.push(Message::Assistant { content: turn.content, tool_calls: calls.clone() });
+            if calls.is_empty() {
+                return Ok(());
+            }
+
+            for (call, args) in calls.iter().zip(parsed) {
+                let summary = match &args {
+                    Ok(args) => tools::summarize(&call.function.name, args),
+                    Err(_) => "(invalid arguments)".into(),
+                };
+                self.send(UiEvent::ToolCall { name: call.function.name.clone(), summary });
+
+                let output = match args {
+                    Ok(args) => tools::execute(&call.function.name, &args, &self.events, cancel).await?,
+                    Err(msg) => ToolOutput::error(msg),
+                };
+                self.send(UiEvent::ToolResult { text: output.text.clone(), is_error: output.is_error });
+                self.messages.push(Message::Tool { tool_call_id: call.id.clone(), content: output.text });
+            }
+        }
+        bail!("stopped after {MAX_STEPS} steps without a final answer")
+    }
+
+    /// After a cancel or an error, every tool call in the history still needs a
+    /// result, or the next request is rejected.
+    fn repair_history(&mut self) {
+        let Some(pos) = self
+            .messages
+            .iter()
+            .rposition(|m| matches!(m, Message::Assistant { tool_calls, .. } if !tool_calls.is_empty()))
+        else {
+            return;
+        };
+        let missing: Vec<String> = {
+            let Message::Assistant { tool_calls, .. } = &self.messages[pos] else { return };
+            let answered: HashSet<&str> = self.messages[pos + 1..]
+                .iter()
+                .filter_map(|m| match m {
+                    Message::Tool { tool_call_id, .. } => Some(tool_call_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            tool_calls.iter().filter(|c| !answered.contains(c.id.as_str())).map(|c| c.id.clone()).collect()
+        };
+        for id in missing {
+            self.messages.push(Message::Tool {
+                tool_call_id: id,
+                content: "error: interrupted before this tool call finished".into(),
+            });
+        }
+    }
+
+    fn send(&self, event: UiEvent) {
+        let _ = self.events.send(event);
+    }
+
+    fn send_profile(&self) {
+        self.send(UiEvent::ProfileChanged {
+            name: self.client.profile.name.clone(),
+            model: self.client.profile.model.clone(),
+        });
+    }
+}
+
+fn system_prompt() -> String {
+    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| "unknown".into());
+    format!(
+        "You are agentalo, a coding assistant running in a terminal on {os}.\n\
+         The working directory is {cwd}.\n\
+         Use the tools to look at files and run commands instead of guessing. \
+         Call one tool at a time and read its result before deciding what to do next. \
+         When you are done, answer briefly in plain text.",
+        os = std::env::consts::OS,
+    )
+}
