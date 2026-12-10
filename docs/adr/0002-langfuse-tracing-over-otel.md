@@ -23,7 +23,7 @@ Langfuse is self-hosted locally and accepts OTLP over HTTP at
 - Span layout: one trace per user turn, grouped into a Langfuse session for
   the whole run. Under the turn span, one generation span per model call
   (input: messages and tools; output; model; token usage) and one tool span
-  per tool call, nested in the step that asked for it. A cancelled turn is
+  per tool call, under the turn, after the step that requested it. A cancelled turn is
   marked `WARNING`, other failures `ERROR`.
 - Full content is captured: prompts, tool definitions, model output, tool
   arguments (as the model sent them, even when invalid JSON) and tool
