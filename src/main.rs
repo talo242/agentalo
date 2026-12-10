@@ -4,6 +4,8 @@ mod config;
 mod keychain;
 mod llm;
 mod oauth;
+#[allow(dead_code)]
+mod telemetry;
 mod tools;
 
 use anyhow::{Context, Result, bail};
