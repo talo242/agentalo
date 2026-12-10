@@ -55,7 +55,7 @@ async fn main() -> Result<()> {
     match args.command.as_deref() {
         Some("login") => {
             let key = oauth::login(|s| eprintln!("{s}")).await?;
-            keychain::set("openrouter", &key)?;
+            keychain::set("openrouter", &key).context(keychain::NOT_SAVED)?;
             println!("Signed in. Key saved to the macOS Keychain.");
             return Ok(());
         }

@@ -54,15 +54,16 @@ fn parse_callback(target: &str, state: &str) -> Callback {
         return Callback::NotOurs;
     }
     let q: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
+    let Some(code) = q.get("code").filter(|c| !c.is_empty()) else {
+        // OpenRouter omits state when the user denies access.
+        return Callback::Failed("sign-in was cancelled or denied in the browser".into());
+    };
     if q.get("state").map(String::as_str) != Some(state) {
         return Callback::Failed(
             "state mismatch; the sign-in response did not match this request".into(),
         );
     }
-    match q.get("code") {
-        Some(c) if !c.is_empty() => Callback::Code(c.clone()),
-        _ => Callback::Failed("the sign-in response had no code".into()),
-    }
+    Callback::Code(code.clone())
 }
 
 async fn respond(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
@@ -139,7 +140,10 @@ async fn wait_for_callback(
 }
 
 async fn exchange(code: &str, verifier: &str) -> Result<String> {
-    let resp = reqwest::Client::new()
+    let resp = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("building HTTP client")?
         .post(EXCHANGE_URL)
         .json(&serde_json::json!({
             "code": code,
@@ -173,7 +177,12 @@ pub async fn login(status: impl Fn(String)) -> Result<String> {
     let url = auth_url(port, &challenge_for(&verifier), &state);
     status("Opening your browser…".into());
     status(format!("If it didn't open: {url}"));
-    let _ = std::process::Command::new("open").arg(&url).spawn();
+    let _ = std::process::Command::new("open")
+        .arg(&url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
     let code = wait_for_callback(listener, &state, LOGIN_TIMEOUT).await?;
     exchange(&code, &verifier).await
 }
@@ -223,6 +232,20 @@ mod tests {
             parse_callback("/callback?state=ST", "ST"),
             Callback::Failed(_)
         ));
+    }
+
+    #[test]
+    fn parse_callback_denial_reports_cancelled_not_state_mismatch() {
+        for target in ["/callback", "/callback?error=access_denied"] {
+            match parse_callback(target, "ST") {
+                Callback::Failed(m) => assert!(m.contains("cancelled or denied"), "{target}: {m}"),
+                other => panic!("{target}: {other:?}"),
+            }
+        }
+        match parse_callback("/callback?code=abc&state=XX", "ST") {
+            Callback::Failed(m) => assert!(m.contains("state mismatch"), "{m}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

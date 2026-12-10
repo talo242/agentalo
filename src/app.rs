@@ -182,7 +182,10 @@ impl App {
             "quit" | "exit" | "q" => self.quit = true,
             "help" => self.info(HELP),
             "login" => {
-                let _ = self.commands.send(Cmd::Login);
+                let cancel = CancellationToken::new();
+                self.cancel = Some(cancel.clone());
+                self.busy = true;
+                let _ = self.commands.send(Cmd::Login { cancel });
             }
             "clear" => {
                 self.entries.clear();

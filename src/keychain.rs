@@ -10,6 +10,9 @@ use anyhow::{Context, Result, bail};
 
 pub const SERVICE: &str = "agentalo";
 
+/// Context for a failed save right after a successful sign-in.
+pub const NOT_SAVED: &str = "a key labelled agentalo was created on OpenRouter but not saved; revoke it at https://openrouter.ai/keys";
+
 const SECURITY: &str = "/usr/bin/security";
 /// Exit status of `security` when the item does not exist.
 const NOT_FOUND: i32 = 44;
@@ -27,11 +30,16 @@ pub fn delete(account: &str) -> Result<bool> {
 }
 
 fn get_in(service: &str, account: &str) -> Result<Option<String>> {
-    let output = Command::new(SECURITY)
+    let output = match Command::new(SECURITY)
         .args(["find-generic-password", "-s", service, "-a", account, "-w"])
         .stdin(Stdio::null())
         .output()
-        .context("could not run security")?;
+    {
+        Ok(o) => o,
+        // No `security` binary (not macOS): there is no Keychain to read.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("could not run security"),
+    };
     match output.status.code() {
         Some(0) => {
             let key = String::from_utf8(output.stdout).context("Keychain item is not text")?;

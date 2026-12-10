@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender},
@@ -27,7 +27,9 @@ pub enum Cmd {
         cancel: CancellationToken,
     },
     SetProfile(Profile),
-    Login,
+    Login {
+        cancel: CancellationToken,
+    },
     SetModel(String),
     Clear,
 }
@@ -103,7 +105,15 @@ impl Agent {
                         }
                     }
                 }
-                Cmd::Login => self.login().await,
+                Cmd::Login { cancel } => {
+                    tokio::select! {
+                        _ = self.login() => {}
+                        _ = cancel.cancelled() => {
+                            self.send(UiEvent::Info("sign-in cancelled".into()));
+                        }
+                    }
+                    self.send(UiEvent::TurnDone);
+                }
                 Cmd::SetModel(model) => {
                     self.client.profile.model = model;
                     self.send_profile();
@@ -236,7 +246,7 @@ impl Agent {
         // Both of these shell out to `security`, so keep them off the async threads.
         let profile = self.client.profile.clone();
         let result = tokio::task::spawn_blocking(move || {
-            keychain::set("openrouter", &key)?;
+            keychain::set("openrouter", &key).context(keychain::NOT_SAVED)?;
             Client::new(profile)
         })
         .await;
@@ -244,6 +254,11 @@ impl Agent {
             Ok(Ok(client)) => {
                 self.client = client;
                 self.send(UiEvent::Info("signed in; key saved to the Keychain".into()));
+                if self.client.profile.name != "openrouter" {
+                    self.send(UiEvent::Info(
+                        "switch with /profile openrouter to use it".into(),
+                    ));
+                }
                 self.send_profile();
             }
             Ok(Err(e)) => self.send(UiEvent::Error(format!("{e:#}"))),

@@ -62,7 +62,7 @@ built-in one wholesale, so a custom `[profiles.openrouter]` must set
 
 ### API keys
 
-A profile gets its key from one source:
+A profile gets its key from:
 
 - `api_key_keychain`: the account name of a macOS Keychain item with service
   `agentalo`. `agentalo login` saves the OpenRouter key as account
