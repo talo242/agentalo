@@ -26,11 +26,17 @@ HTTP at `/api/public/otel`.
   stays off and the TUI shows an error with the reason.
 - Span layout: one trace per user turn, grouped into a Langfuse session for
   the whole run. Under the turn span, one generation span per model call
-  (input: messages and tools; output; model; token usage) and one tool span
-  per tool call, under the turn, after the step that requested it. A
+  (input: messages and tools; output as an assistant chat message, so
+  Langfuse shows it in its chat view; model; token usage) and one tool span
+  per tool call, under the turn, after the step that requested it. A tool
+  that asks the user first gets an `approval` span under its tool span,
+  covering the wait and recording the answer, so the wait is not mistaken
+  for the tool's run time. A
   cancelled turn is marked `WARNING`, other failures `ERROR`. A model call
   that fails is marked `ERROR` on its generation span too; a cancelled one is
-  left unmarked, since the turn already says so.
+  left unmarked, since the turn already says so. A tool call the user
+  declines is marked `WARNING`, not `ERROR`: it is their choice, not a
+  failure.
 - Full content is captured: prompts, tool definitions, model output, tool
   arguments (as the model sent them, even when invalid JSON) and tool
   results. This is a single-user setup, and the content is what makes the

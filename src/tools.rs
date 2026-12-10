@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -23,6 +23,17 @@ const READ_MAX_LINE_CHARS: usize = 500;
 pub struct ToolOutput {
     pub text: String,
     pub is_error: bool,
+    /// Set when the user was asked to approve the call.
+    pub approval: Option<Approval>,
+}
+
+/// When the user was asked to approve a tool call, when they answered, and
+/// what they said.
+#[derive(Clone, Copy, Debug)]
+pub struct Approval {
+    pub asked: SystemTime,
+    pub answered: SystemTime,
+    pub approved: bool,
 }
 
 impl ToolOutput {
@@ -30,6 +41,7 @@ impl ToolOutput {
         Self {
             text: text.into(),
             is_error: false,
+            approval: None,
         }
     }
 
@@ -37,6 +49,7 @@ impl ToolOutput {
         Self {
             text: text.into(),
             is_error: true,
+            approval: None,
         }
     }
 }
@@ -163,6 +176,7 @@ async fn bash(
     };
 
     // Ask the user before running anything.
+    let asked = SystemTime::now();
     let (reply_tx, reply_rx) = oneshot::channel();
     let _ = events.send(UiEvent::Approval { reply: reply_tx });
     let approved = tokio::select! {
@@ -170,10 +184,21 @@ async fn bash(
         _ = cancel.cancelled() => return Err(Cancelled.into()),
         reply = reply_rx => reply.unwrap_or(false),
     };
-    if !approved {
-        return Ok(ToolOutput::error("The user declined to run this command."));
-    }
+    let approval = Some(Approval {
+        asked,
+        answered: SystemTime::now(),
+        approved,
+    });
+    let mut output = if approved {
+        run_command(command, cancel).await?
+    } else {
+        ToolOutput::error("The user declined to run this command.")
+    };
+    output.approval = approval;
+    Ok(output)
+}
 
+async fn run_command(command: &str, cancel: &CancellationToken) -> Result<ToolOutput> {
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(command)
@@ -233,6 +258,7 @@ async fn bash(
     Ok(ToolOutput {
         text: truncate(&text, MAX_OUTPUT_BYTES),
         is_error: !output.status.success(),
+        approval: None,
     })
 }
 
@@ -286,6 +312,51 @@ mod tests {
         for name in ["PATH", "HOME", "LANG", "TERM"] {
             assert!(!is_secret_var(name), "{name}");
         }
+    }
+
+    /// Answers every approval request with `answer`.
+    fn approver(answer: bool) -> UnboundedSender<UiEvent> {
+        let (tx, mut rx) = unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                if let UiEvent::Approval { reply } = event {
+                    let _ = reply.send(answer);
+                }
+            }
+        });
+        tx
+    }
+
+    #[tokio::test]
+    async fn bash_records_approval() {
+        let args = json!({ "command": "true" });
+        let before = SystemTime::now();
+        let output = bash(&args, &approver(true), &CancellationToken::new())
+            .await
+            .unwrap();
+        let approval = output.approval.expect("approval recorded");
+        assert!(approval.approved);
+        assert!(before <= approval.asked);
+        assert!(approval.asked <= approval.answered);
+        assert!(!output.is_error);
+    }
+
+    #[tokio::test]
+    async fn bash_records_declined_approval() {
+        let args = json!({ "command": "true" });
+        let output = bash(&args, &approver(false), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!output.approval.expect("approval recorded").approved);
+        assert!(output.is_error);
+    }
+
+    #[tokio::test]
+    async fn bash_without_command_asks_nothing() {
+        let output = bash(&json!({}), &approver(true), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(output.approval.is_none());
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use opentelemetry::trace::{Span, Status, TraceContextExt, Tracer, TracerProvider};
+use opentelemetry::trace::{Span, SpanBuilder, Status, TraceContextExt, Tracer, TracerProvider};
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
@@ -18,7 +18,7 @@ use rand::RngCore;
 use serde_json::{Value, json};
 
 use crate::llm::AssistantTurn;
-use crate::tools::ToolOutput;
+use crate::tools::{Approval, ToolOutput};
 
 const DEFAULT_HOST: &str = "http://localhost:3000";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -71,13 +71,15 @@ impl Inner {
         }
     }
 
+    fn builder(&self, name: String, kind: &'static str) -> SpanBuilder {
+        self.tracer.span_builder(name).with_attributes([
+            KeyValue::new("langfuse.session.id", self.session_id.to_string()),
+            KeyValue::new("langfuse.observation.type", kind),
+        ])
+    }
+
     fn start(&self, name: String, kind: &'static str, parent: &Context) -> SdkSpan {
-        self.tracer
-            .span_builder(name)
-            .with_attributes([
-                KeyValue::new("langfuse.session.id", self.session_id.to_string()),
-                KeyValue::new("langfuse.observation.type", kind),
-            ])
+        self.builder(name, kind)
             .start_with_context(&self.tracer, parent)
     }
 }
@@ -227,7 +229,7 @@ impl Turn {
             "langfuse.observation.input",
             arguments.to_string(),
         ));
-        ToolSpan(Some(span))
+        ToolSpan(Some((inner.clone(), self.cx.with_span(span))))
     }
 
     pub fn set_output(&mut self, text: &str) {
@@ -281,11 +283,14 @@ impl Generation {
 
     pub fn finish(self, turn: &AssistantTurn) {
         let Some(mut span) = self.0 else { return };
-        let output = json!({
-            "content": turn.content,
-            "reasoning": turn.reasoning,
-            "tool_calls": turn.tool_calls,
-        });
+        // Shaped as a chat message so Langfuse shows it in its chat view.
+        let mut output = json!({"role": "assistant", "content": turn.content});
+        if !turn.tool_calls.is_empty() {
+            output["tool_calls"] = json!(turn.tool_calls);
+        }
+        if !turn.reasoning.is_empty() {
+            output["reasoning"] = json!(turn.reasoning);
+        }
         span.set_attribute(KeyValue::new(
             "langfuse.observation.output",
             output.to_string(),
@@ -307,21 +312,49 @@ impl Generation {
     }
 }
 
-pub struct ToolSpan(Option<SdkSpan>);
+/// The tool span ends when this is dropped, finished or not.
+pub struct ToolSpan(Option<(Inner, Context)>);
 
 impl ToolSpan {
     pub fn finish(self, output: &ToolOutput) {
-        let Some(mut span) = self.0 else { return };
+        let Some((inner, cx)) = self.0 else { return };
+        let span = cx.span();
         span.set_attribute(KeyValue::new(
             "langfuse.observation.output",
             output.text.clone(),
         ));
-        if output.is_error {
+        if let Some(approval) = &output.approval {
+            approval_span(&inner, &cx, approval);
+        }
+        if output.approval.is_some_and(|a| !a.approved) {
+            // The user's choice, not a failure.
+            span.set_attribute(KeyValue::new("langfuse.observation.level", "WARNING"));
+            span.set_attribute(KeyValue::new(
+                "langfuse.observation.status_message",
+                "declined by the user",
+            ));
+        } else if output.is_error {
             span.set_attribute(KeyValue::new("langfuse.observation.level", "ERROR"));
             span.set_status(Status::error(output.text.clone()));
         }
         span.end();
     }
+}
+
+/// The time spent waiting for the user, under the tool span, so the tool's
+/// own run time is the rest.
+fn approval_span(inner: &Inner, parent: &Context, approval: &Approval) {
+    let answer = if approval.approved {
+        "approved"
+    } else {
+        "declined"
+    };
+    let mut span = inner
+        .builder("approval".into(), "span")
+        .with_start_time(approval.asked)
+        .start_with_context(&inner.tracer, parent);
+    span.set_attribute(KeyValue::new("langfuse.observation.output", answer));
+    span.end_with_timestamp(approval.answered);
 }
 
 #[cfg(test)]
@@ -331,7 +364,7 @@ mod tests {
     use opentelemetry_sdk::trace::InMemorySpanExporter;
     use opentelemetry_sdk::trace::SpanData;
     use std::cell::Cell;
-    use std::time::Instant;
+    use std::time::{Instant, SystemTime};
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: HashMap<String, String> = pairs
@@ -367,6 +400,7 @@ mod tests {
         ToolOutput {
             text: text.into(),
             is_error: false,
+            approval: None,
         }
     }
 
@@ -541,6 +575,85 @@ mod tests {
         let spans = exporter.get_finished_spans().unwrap();
         let tool = spans.iter().find(|s| s.name == "bash").unwrap();
         assert_eq!(attr(tool, "langfuse.observation.level").unwrap(), "ERROR");
+    }
+
+    fn approved(answer: bool, asked: SystemTime, answered: SystemTime) -> Approval {
+        Approval {
+            asked,
+            answered,
+            approved: answer,
+        }
+    }
+
+    #[test]
+    fn approval_is_a_child_span_with_its_own_times() {
+        let (exporter, t) = setup();
+        let turn = t.turn("x");
+        let span = turn.tool("bash", "{}");
+        let asked = SystemTime::now();
+        let answered = asked + Duration::from_secs(40);
+        let mut output = ok("o");
+        output.approval = Some(approved(true, asked, answered));
+        span.finish(&output);
+        turn.finish(Outcome::Done);
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let tool = spans.iter().find(|s| s.name == "bash").unwrap();
+        let approval = spans.iter().find(|s| s.name == "approval").unwrap();
+        assert_eq!(approval.parent_span_id, tool.span_context.span_id());
+        assert_eq!(
+            approval.span_context.trace_id(),
+            tool.span_context.trace_id()
+        );
+        assert_eq!(approval.start_time, asked);
+        assert_eq!(approval.end_time, answered);
+        assert_eq!(
+            attr(approval, "langfuse.observation.output").unwrap(),
+            "approved"
+        );
+        assert_eq!(attr(tool, "langfuse.observation.level"), None);
+    }
+
+    #[test]
+    fn declined_tool_is_a_warning_not_an_error() {
+        let (exporter, t) = setup();
+        let turn = t.turn("x");
+        let span = turn.tool("bash", "{}");
+        let now = SystemTime::now();
+        let mut output = ToolOutput::error("The user declined to run this command.");
+        output.approval = Some(approved(false, now, now));
+        span.finish(&output);
+        turn.finish(Outcome::Done);
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let tool = spans.iter().find(|s| s.name == "bash").unwrap();
+        assert_eq!(attr(tool, "langfuse.observation.level").unwrap(), "WARNING");
+        assert_eq!(
+            attr(tool, "langfuse.observation.status_message").unwrap(),
+            "declined by the user"
+        );
+        assert_eq!(tool.status, Status::Unset);
+        let approval = spans.iter().find(|s| s.name == "approval").unwrap();
+        assert_eq!(
+            attr(approval, "langfuse.observation.output").unwrap(),
+            "declined"
+        );
+    }
+
+    #[test]
+    fn generation_output_is_an_assistant_message() {
+        let (exporter, t) = setup();
+        let turn = t.turn("x");
+        let mut answer = assistant(None);
+        answer.reasoning = String::new();
+        turn.generation(1, "m", || json!({})).finish(&answer);
+        turn.finish(Outcome::Done);
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let g = spans.iter().find(|s| s.name == "step 1").unwrap();
+        let out: Value =
+            serde_json::from_str(&attr(g, "langfuse.observation.output").unwrap()).unwrap();
+        assert_eq!(out, json!({"role": "assistant", "content": "hi"}));
     }
 
     #[test]
