@@ -61,7 +61,7 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, Serialize)]
 pub struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -69,8 +69,11 @@ pub struct Usage {
     pub cost: Option<f64>,
 }
 
+#[derive(Debug, Clone, Serialize)]
 pub struct AssistantTurn {
     pub content: String,
+    /// The model's reasoning text, if it streamed any.
+    pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<Usage>,
 }
@@ -108,6 +111,20 @@ impl Client {
         self.not_signed_in.is_none()
     }
 
+    /// The JSON that `stream_chat` sends.
+    pub fn request_body(&self, messages: &[Message], tools: &Value) -> Value {
+        json!({
+            "model": self.profile.model,
+            "messages": messages,
+            "tools": tools,
+            "stream": true,
+            // Ask for token counts in the final chunk.
+            "stream_options": { "include_usage": true },
+            // OpenRouter: include the cost in that usage. Other servers ignore it.
+            "usage": { "include": true },
+        })
+    }
+
     /// Sends the conversation and streams the reply. Text and reasoning deltas are
     /// forwarded to the UI as they arrive; the full turn is returned at the end.
     pub async fn stream_chat(
@@ -124,16 +141,7 @@ impl Client {
             "{}/chat/completions",
             self.profile.base_url.trim_end_matches('/')
         );
-        let body = json!({
-            "model": self.profile.model,
-            "messages": messages,
-            "tools": tools,
-            "stream": true,
-            // Ask for token counts in the final chunk.
-            "stream_options": { "include_usage": true },
-            // OpenRouter: include the cost in that usage. Other servers ignore it.
-            "usage": { "include": true },
-        });
+        let body = self.request_body(messages, tools);
 
         let mut request = self.http.post(&url).json(&body);
         if let Some(key) = &self.api_key {
@@ -194,6 +202,7 @@ struct PartialCall {
 #[derive(Default)]
 struct Accumulator {
     content: String,
+    reasoning: String,
     calls: Vec<PartialCall>,
     usage: Option<Usage>,
 }
@@ -227,6 +236,7 @@ impl Accumulator {
             .and_then(Value::as_str)
             .or_else(|| delta.get("reasoning_content").and_then(Value::as_str));
         if let Some(text) = reasoning.filter(|t| !t.is_empty()) {
+            self.reasoning.push_str(text);
             let _ = events.send(UiEvent::ReasoningDelta(text.to_owned()));
         }
 
@@ -308,6 +318,7 @@ impl Accumulator {
             .collect();
         AssistantTurn {
             content: self.content,
+            reasoning: self.reasoning,
             tool_calls,
             usage: self.usage,
         }
@@ -378,6 +389,32 @@ mod tests {
         let usage = turn.usage.unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (120, 30));
         assert_eq!(usage.cost, Some(0.0004));
+    }
+
+    #[test]
+    fn request_body_matches_what_is_sent() {
+        let profile: crate::config::Profile =
+            toml::from_str("base_url = \"u\"\nmodel = \"m\"").unwrap();
+        let client = Client::new(profile).unwrap();
+        let tools = json!([{"type": "function"}]);
+        let messages = [Message::System {
+            content: "be brief".into(),
+        }];
+        let body = client.request_body(&messages, &tools);
+        assert_eq!(body["model"], "m");
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["tools"], tools);
+        assert_eq!(body["stream"], true);
+    }
+
+    #[test]
+    fn reasoning_is_accumulated() {
+        let turn = run(&[
+            json!({"choices":[{"delta":{"reasoning":"a"}}]}),
+            json!({"choices":[{"delta":{"reasoning_content":"b"}}]}),
+        ])
+        .unwrap();
+        assert_eq!(turn.reasoning, "ab");
     }
 
     #[test]
