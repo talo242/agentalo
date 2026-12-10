@@ -1,0 +1,58 @@
+# 2. Trace to Langfuse with OpenTelemetry spans
+
+- Status: accepted
+- Date: 2026-12-10
+
+## Context
+
+The main goal is learning: seeing how an agent loop looks as a trace (turns,
+model calls, tool calls) and how OpenTelemetry works underneath. The second
+goal is debugging, to see exactly what was sent to the model and what came
+back when a turn goes wrong.
+
+Langfuse is self-hosted locally and accepts OTLP over HTTP at
+`/api/public/otel`.
+
+## Decision
+
+- Use the OpenTelemetry crates directly (`opentelemetry`, `opentelemetry_sdk`,
+  `opentelemetry-otlp`), with no `tracing` layer in between.
+- Configuration is by environment variable: `LANGFUSE_PUBLIC_KEY`,
+  `LANGFUSE_SECRET_KEY` and a host. Without the keys tracing is off and the
+  agent behaves as before. When on, the TUI shows `tracing to <host>`.
+- Span layout: one trace per user turn, grouped into a Langfuse session for
+  the whole run. Under the turn span, one generation span per model call
+  (input: messages and tools; output; model; token usage) and one tool span
+  per tool call, nested in the step that asked for it. A cancelled turn is
+  marked `WARNING`, other failures `ERROR`.
+- Full content is captured: prompts, tool definitions, model output, tool
+  arguments (as the model sent them, even when invalid JSON) and tool
+  results. This is a local, single-user setup, and the content is what makes
+  the traces useful.
+- Only `http://` hosts are supported. The OTLP exporter is built without TLS
+  on purpose, to keep the dependency tree small for a local Langfuse. An
+  `https://` host shows an error in the TUI at startup and no traces are
+  sent.
+
+## Alternatives considered
+
+- **`tracing` + `tracing-opentelemetry`:** the common route in Rust, but it
+  adds a layer of indirection and attribute mapping that hides what the spans
+  are. Using OTel directly is the point of the exercise.
+- **Langfuse ingestion API:** a proprietary REST format, replaced upstream by
+  OTLP, and it teaches nothing portable.
+- **OpenRouter broadcast:** OpenRouter can forward traces to Langfuse, but it
+  runs in the cloud and can't reach a Langfuse on localhost. It also only
+  sees model calls, not turns or tools.
+
+## Consequences
+
+- If the exporter fails (Langfuse down, bad keys, rejected auth) nothing is
+  shown, so the TUI never gets garbage written over it. A missing trace is the
+  only symptom.
+- Quitting waits at most 2 seconds for the final flush.
+- Spans still open when the user quits mid-turn are lost.
+- No TLS, so hosted Langfuse over https needs the exporter rebuilt with a TLS
+  feature.
+- Traces contain everything typed and every file the tools read. Don't point
+  this at a shared Langfuse.

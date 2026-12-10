@@ -10,9 +10,9 @@ use base64::engine::general_purpose::STANDARD;
 use opentelemetry::trace::{Span, Status, TraceContextExt, Tracer, TracerProvider};
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
-use opentelemetry_sdk::trace::{
-    SdkTracer, SdkTracerProvider, Span as SdkSpan, SpanExporter as SdkSpanExporter,
-};
+#[cfg(test)]
+use opentelemetry_sdk::trace::SpanExporter as SdkSpanExporter;
+use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span as SdkSpan};
 use rand::RngCore;
 use serde_json::{Value, json};
 
@@ -105,6 +105,7 @@ impl Telemetry {
     }
 
     /// Synchronous exporter, for tests.
+    #[cfg(test)]
     pub fn with_exporter(exporter: impl SdkSpanExporter + 'static) -> Telemetry {
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter)

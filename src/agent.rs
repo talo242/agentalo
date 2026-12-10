@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde_json::Value;
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender},
@@ -14,11 +14,33 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Profile;
 use crate::llm::{Cancelled, Client, Message, Usage};
+use crate::telemetry::{Outcome, Telemetry, Turn};
 use crate::tools::{self, ToolOutput};
 use crate::{keychain, oauth};
 
 /// Stops a turn in which the model keeps calling tools without finishing.
 const MAX_STEPS: usize = 25;
+
+/// Returned when a turn hits `MAX_STEPS`, so the caller can tell it from other errors.
+#[derive(Debug)]
+struct MaxSteps;
+
+impl std::fmt::Display for MaxSteps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stopped after {MAX_STEPS} steps without a final answer")
+    }
+}
+
+impl std::error::Error for MaxSteps {}
+
+fn outcome_of(result: &Result<()>) -> Outcome {
+    match result {
+        Ok(()) => Outcome::Done,
+        Err(e) if e.is::<Cancelled>() => Outcome::Cancelled,
+        Err(e) if e.is::<MaxSteps>() => Outcome::MaxSteps(MAX_STEPS),
+        Err(e) => Outcome::Error(format!("{e:#}")),
+    }
+}
 
 /// From the UI to the agent.
 pub enum Cmd {
@@ -64,25 +86,39 @@ pub struct Agent {
     client: Client,
     messages: Vec<Message>,
     events: UnboundedSender<UiEvent>,
+    telemetry: Telemetry,
 }
 
 impl Agent {
-    pub fn new(client: Client, events: UnboundedSender<UiEvent>) -> Self {
+    pub fn new(client: Client, events: UnboundedSender<UiEvent>, telemetry: Telemetry) -> Self {
         Self {
             client,
             messages: vec![Message::System {
                 content: system_prompt(),
             }],
             events,
+            telemetry,
         }
     }
 
     pub async fn run(mut self, mut commands: UnboundedReceiver<Cmd>) {
+        if self.telemetry.enabled() {
+            let host = self.telemetry.host().unwrap_or_default();
+            self.send(if host.starts_with("https://") {
+                UiEvent::Error(
+                    "tracing: https hosts aren't supported; traces will not be sent".into(),
+                )
+            } else {
+                UiEvent::Info(format!("tracing to {host}"))
+            });
+        }
         while let Some(cmd) = commands.recv().await {
             match cmd {
                 Cmd::User { text, cancel } => {
-                    let result = self.run_turn(text, &cancel).await;
+                    let mut turn = self.telemetry.turn(&text);
+                    let result = self.run_turn(text, &cancel, &mut turn).await;
                     self.repair_history();
+                    turn.finish(outcome_of(&result));
                     match result {
                         Ok(()) => {}
                         Err(e) if e.is::<Cancelled>() => {
@@ -123,15 +159,24 @@ impl Agent {
         }
     }
 
-    async fn run_turn(&mut self, text: String, cancel: &CancellationToken) -> Result<()> {
+    async fn run_turn(
+        &mut self,
+        text: String,
+        cancel: &CancellationToken,
+        trace: &mut Turn,
+    ) -> Result<()> {
         self.messages.push(Message::User { content: text });
         let tool_defs = tools::definitions();
 
-        for _ in 0..MAX_STEPS {
+        for step in 1..=MAX_STEPS {
+            let generation = trace.generation(step, &self.client.profile.model, || {
+                self.client.request_body(&self.messages, &tool_defs)
+            });
             let turn = self
                 .client
                 .stream_chat(&self.messages, &tool_defs, &self.events, cancel)
                 .await?;
+            generation.finish(&turn);
             if let Some(usage) = turn.usage {
                 self.send(UiEvent::Usage(usage));
             }
@@ -152,12 +197,18 @@ impl Agent {
                 })
                 .collect();
             let mut calls = turn.tool_calls;
+            // The tool spans get the arguments as the model sent them.
+            let raw_args: Vec<String> =
+                calls.iter().map(|c| c.function.arguments.clone()).collect();
             for (call, args) in calls.iter_mut().zip(&parsed) {
                 if args.is_err() {
                     call.function.arguments = "{}".into();
                 }
             }
 
+            if calls.is_empty() {
+                trace.set_output(&turn.content);
+            }
             self.messages.push(Message::Assistant {
                 content: turn.content,
                 tool_calls: calls.clone(),
@@ -166,7 +217,7 @@ impl Agent {
                 return Ok(());
             }
 
-            for (call, args) in calls.iter().zip(parsed) {
+            for ((call, args), raw) in calls.iter().zip(parsed).zip(&raw_args) {
                 let summary = match &args {
                     Ok(args) => tools::summarize(&call.function.name, args),
                     Err(_) => "(invalid arguments)".into(),
@@ -176,12 +227,14 @@ impl Agent {
                     summary,
                 });
 
+                let span = trace.tool(&call.function.name, raw);
                 let output = match args {
                     Ok(args) => {
                         tools::execute(&call.function.name, &args, &self.events, cancel).await?
                     }
                     Err(msg) => ToolOutput::error(msg),
                 };
+                span.finish(&output);
                 self.send(UiEvent::ToolResult {
                     text: output.text.clone(),
                     is_error: output.is_error,
@@ -192,7 +245,7 @@ impl Agent {
                 });
             }
         }
-        bail!("stopped after {MAX_STEPS} steps without a final answer")
+        Err(MaxSteps.into())
     }
 
     /// After a cancel or an error, every tool call in the history still needs a
@@ -295,4 +348,26 @@ fn system_prompt() -> String {
          When you are done, answer briefly in plain text.",
         os = std::env::consts::OS,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_turn_results_to_outcomes() {
+        assert!(matches!(outcome_of(&Ok(())), Outcome::Done));
+        assert!(matches!(
+            outcome_of(&Err(Cancelled.into())),
+            Outcome::Cancelled
+        ));
+        assert!(matches!(
+            outcome_of(&Err(MaxSteps.into())),
+            Outcome::MaxSteps(MAX_STEPS)
+        ));
+        assert!(matches!(
+            outcome_of(&Err(anyhow::anyhow!("boom"))),
+            Outcome::Error(m) if m == "boom"
+        ));
+    }
 }

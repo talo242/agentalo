@@ -4,7 +4,6 @@ mod config;
 mod keychain;
 mod llm;
 mod oauth;
-#[allow(dead_code)]
 mod telemetry;
 mod tools;
 
@@ -15,6 +14,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use crate::agent::Agent;
 use crate::app::App;
 use crate::config::Config;
+use crate::telemetry::Telemetry;
 
 const USAGE: &str = "\
 usage: agentalo [--profile <name>] [--model <name>]
@@ -88,7 +88,8 @@ async fn main() -> Result<()> {
     if !client.signed_in() {
         let _ = event_tx.send(agent::not_signed_in_notice(&profile.name));
     }
-    tokio::spawn(Agent::new(client, event_tx).run(cmd_rx));
+    let telemetry = Telemetry::init();
+    tokio::spawn(Agent::new(client, event_tx, telemetry.clone()).run(cmd_rx));
 
     let mut app = App::new(config, &profile, cmd_tx);
     let mut terminal = ratatui::init();
@@ -96,6 +97,7 @@ async fn main() -> Result<()> {
     let result = app::run(&mut terminal, &mut app, &mut event_rx).await;
     let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
+    telemetry.shutdown();
     result
 }
 
