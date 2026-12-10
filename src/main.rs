@@ -77,11 +77,15 @@ async fn main() -> Result<()> {
     if let Some(model) = args.model {
         profile.model = model;
     }
-    // Fails here, before the TUI starts, if the API key is missing.
+    // Fails here, before the TUI starts, if the key can't be read. A profile
+    // that only needs a sign-in still starts, so `/login` is reachable.
     let client = llm::Client::new(profile.clone())?;
 
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (event_tx, mut event_rx) = unbounded_channel();
+    if !client.signed_in() {
+        let _ = event_tx.send(agent::not_signed_in_notice(&profile.name));
+    }
     tokio::spawn(Agent::new(client, event_tx).run(cmd_rx));
 
     let mut app = App::new(config, &profile, cmd_tx);

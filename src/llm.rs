@@ -11,7 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::UiEvent;
-use crate::config::Profile;
+use crate::config::{NotSignedIn, Profile};
 
 /// Returned (inside `anyhow::Error`) when the user cancels a turn.
 #[derive(Debug)]
@@ -79,16 +79,33 @@ pub struct Client {
     http: reqwest::Client,
     pub profile: Profile,
     api_key: Option<String>,
+    /// Set when the profile has no key yet but `/login` can get one.
+    not_signed_in: Option<NotSignedIn>,
 }
 
 impl Client {
+    /// Blocking: reads the key. A profile that is only missing a sign-in still
+    /// gets a client, so the TUI can start and offer `/login`.
     pub fn new(profile: Profile) -> Result<Self> {
-        let api_key = profile.api_key()?;
+        let key = profile.api_key();
+        Self::from_key(profile, key)
+    }
+
+    fn from_key(profile: Profile, key: Result<Option<String>>) -> Result<Self> {
+        let (api_key, not_signed_in) = match key {
+            Ok(key) => (key, None),
+            Err(e) => (None, Some(e.downcast::<NotSignedIn>()?)),
+        };
         Ok(Self {
             http: reqwest::Client::new(),
             profile,
             api_key,
+            not_signed_in,
         })
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.not_signed_in.is_none()
     }
 
     /// Sends the conversation and streams the reply. Text and reasoning deltas are
@@ -100,6 +117,9 @@ impl Client {
         events: &UnboundedSender<UiEvent>,
         cancel: &CancellationToken,
     ) -> Result<AssistantTurn> {
+        if let Some(e) = &self.not_signed_in {
+            bail!("{e} (or type /login)");
+        }
         let url = format!(
             "{}/chat/completions",
             self.profile.base_url.trim_end_matches('/')
@@ -301,6 +321,31 @@ fn next_call_id() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn signed_out_client_starts_and_refuses_to_chat() {
+        let profile: crate::config::Profile =
+            toml::from_str("base_url = \"u\"\nmodel = \"m\"").unwrap();
+        let signed_out = crate::config::NotSignedIn {
+            profile: "openrouter".into(),
+            env: None,
+        };
+        let client = super::Client::from_key(profile, Err(signed_out.into())).unwrap();
+        assert!(!client.signed_in());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let Err(err) = client
+            .stream_chat(&[], &serde_json::json!([]), &tx, &cancel)
+            .await
+        else {
+            panic!("a signed-out client must not chat");
+        };
+        assert!(format!("{err:#}").contains("/login"));
+
+        let profile: crate::config::Profile =
+            toml::from_str("base_url = \"u\"\nmodel = \"m\"").unwrap();
+        assert!(super::Client::from_key(profile, Err(anyhow::anyhow!("cmd failed"))).is_err());
+    }
+
     use super::*;
     use tokio::sync::mpsc::unbounded_channel;
 

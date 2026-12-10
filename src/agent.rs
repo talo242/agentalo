@@ -271,7 +271,16 @@ impl Agent {
             name: self.client.profile.name.clone(),
             model: self.client.profile.model.clone(),
         });
+        if !self.client.signed_in() {
+            self.send(not_signed_in_notice(&self.client.profile.name));
+        }
     }
+}
+
+pub fn not_signed_in_notice(profile: &str) -> UiEvent {
+    UiEvent::Info(format!(
+        "profile {profile} is not signed in: type /login to sign in to OpenRouter"
+    ))
 }
 
 fn system_prompt() -> String {

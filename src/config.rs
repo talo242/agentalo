@@ -65,16 +65,11 @@ impl Profile {
         }
         match (&self.api_key_keychain, &self.api_key_env) {
             (None, None) => Ok(None),
-            (Some(_), env) => {
-                let or_env = env
-                    .as_ref()
-                    .map(|var| format!(" or set ${var}"))
-                    .unwrap_or_default();
-                bail!(
-                    "profile '{}' is not signed in: run `agentalo login`{or_env}",
-                    self.name
-                )
+            (Some(_), env) => Err(NotSignedIn {
+                profile: self.name.clone(),
+                env: env.clone(),
             }
+            .into()),
             (None, Some(var)) => bail!(
                 "profile '{}' needs an API key: set the {var} environment variable",
                 self.name
@@ -82,6 +77,30 @@ impl Profile {
         }
     }
 }
+
+/// A profile that reads its key from the Keychain has none yet. `agentalo login`
+/// (or `/login` in the TUI) fixes it, so the TUI can still start.
+#[derive(Debug)]
+pub struct NotSignedIn {
+    pub profile: String,
+    pub env: Option<String>,
+}
+
+impl std::fmt::Display for NotSignedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "profile '{}' is not signed in: run `agentalo login`",
+            self.profile
+        )?;
+        if let Some(var) = &self.env {
+            write!(f, " or set ${var}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for NotSignedIn {}
 
 fn run_key_command(profile: &str, cmd: &str) -> Result<String> {
     let output = Command::new("sh")
@@ -269,7 +288,15 @@ mod tests {
     #[test]
     fn keychain_missing_and_no_env_says_login() {
         let p = profile(None, Some("AGENTALO_SURELY_UNSET"), Some("openrouter"));
-        assert!(format!("{:#}", p.api_key_with(missing).unwrap_err()).contains("agentalo login"));
+        let err = p.api_key_with(missing).unwrap_err();
+        assert!(format!("{err:#}").contains("agentalo login"));
+        assert!(err.is::<NotSignedIn>());
+    }
+
+    #[test]
+    fn missing_env_only_key_is_not_a_sign_in_problem() {
+        let p = profile(None, Some("AGENTALO_SURELY_UNSET"), None);
+        assert!(!p.api_key_with(missing).unwrap_err().is::<NotSignedIn>());
     }
 
     #[test]
