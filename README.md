@@ -4,6 +4,8 @@ A small agent harness in Rust: a `ratatui` TUI, a streaming client for
 OpenAI-compatible APIs, and a tool loop with `read_file` and `bash`. Each
 `bash` command needs your approval before it runs.
 
+![preview](docs/preview.png)
+
 ## Run it
 
 agentalo talks to OpenRouter.
