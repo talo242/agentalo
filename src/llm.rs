@@ -3,10 +3,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
@@ -84,7 +84,11 @@ pub struct Client {
 impl Client {
     pub fn new(profile: Profile) -> Result<Self> {
         let api_key = profile.api_key()?;
-        Ok(Self { http: reqwest::Client::new(), profile, api_key })
+        Ok(Self {
+            http: reqwest::Client::new(),
+            profile,
+            api_key,
+        })
     }
 
     /// Sends the conversation and streams the reply. Text and reasoning deltas are
@@ -96,7 +100,10 @@ impl Client {
         events: &UnboundedSender<UiEvent>,
         cancel: &CancellationToken,
     ) -> Result<AssistantTurn> {
-        let url = format!("{}/chat/completions", self.profile.base_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/chat/completions",
+            self.profile.base_url.trim_end_matches('/')
+        );
         let body = json!({
             "model": self.profile.model,
             "messages": messages,
@@ -139,7 +146,9 @@ impl Client {
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&line);
-                let Some(data) = line.trim().strip_prefix("data:") else { continue };
+                let Some(data) = line.trim().strip_prefix("data:") else {
+                    continue;
+                };
                 let data = data.trim();
                 if data == "[DONE]" {
                     break 'read;
@@ -188,7 +197,9 @@ impl Accumulator {
             });
         }
 
-        let Some(delta) = chunk.pointer("/choices/0/delta") else { return Ok(()) };
+        let Some(delta) = chunk.pointer("/choices/0/delta") else {
+            return Ok(());
+        };
 
         // Thinking models stream their reasoning separately (the field name varies).
         let reasoning = delta
@@ -199,7 +210,11 @@ impl Accumulator {
             let _ = events.send(UiEvent::ReasoningDelta(text.to_owned()));
         }
 
-        if let Some(text) = delta.get("content").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+        if let Some(text) = delta
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        {
             self.content.push_str(text);
             let _ = events.send(UiEvent::AssistantDelta(text.to_owned()));
         }
@@ -213,7 +228,10 @@ impl Accumulator {
                     // otherwise the fragment belongs to the last one.
                     None => {
                         let starts_new = !id.is_empty()
-                            && self.calls.last().is_none_or(|c| !c.id.is_empty() && c.id != id);
+                            && self
+                                .calls
+                                .last()
+                                .is_none_or(|c| !c.id.is_empty() && c.id != id);
                         if starts_new || self.calls.is_empty() {
                             self.calls.len()
                         } else {
@@ -230,9 +248,10 @@ impl Accumulator {
                 }
                 if let Some(function) = call.get("function") {
                     if let Some(name) = function.get("name").and_then(Value::as_str)
-                        && partial.name.is_empty() {
-                            partial.name = name.to_owned();
-                        }
+                        && partial.name.is_empty()
+                    {
+                        partial.name = name.to_owned();
+                    }
                     match function.get("arguments") {
                         Some(Value::String(s)) => partial.arguments.push_str(s),
                         // A few servers send the arguments as an object, not a string.
@@ -251,15 +270,27 @@ impl Accumulator {
             .into_iter()
             .filter(|c| !c.name.is_empty())
             .map(|c| ToolCall {
-                id: if c.id.is_empty() { next_call_id() } else { c.id },
+                id: if c.id.is_empty() {
+                    next_call_id()
+                } else {
+                    c.id
+                },
                 kind: "function",
                 function: FunctionCall {
                     name: c.name,
-                    arguments: if c.arguments.trim().is_empty() { "{}".into() } else { c.arguments },
+                    arguments: if c.arguments.trim().is_empty() {
+                        "{}".into()
+                    } else {
+                        c.arguments
+                    },
                 },
             })
             .collect();
-        AssistantTurn { content: self.content, tool_calls, usage: self.usage }
+        AssistantTurn {
+            content: self.content,
+            tool_calls,
+            usage: self.usage,
+        }
     }
 }
 
@@ -295,7 +326,10 @@ mod tests {
         assert_eq!(turn.content, "Let me look.");
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].id, "call_1");
-        assert_eq!(turn.tool_calls[0].function.arguments, r#"{"path":"Cargo.toml"}"#);
+        assert_eq!(
+            turn.tool_calls[0].function.arguments,
+            r#"{"path":"Cargo.toml"}"#
+        );
         let usage = turn.usage.unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (120, 30));
         assert_eq!(usage.cost, Some(0.0004));
@@ -308,20 +342,29 @@ mod tests {
             json!({"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"name":"read_file","arguments":"{\"path\":\"x\"}"}}]}}]}),
         ])
         .unwrap();
-        let names: Vec<&str> = turn.tool_calls.iter().map(|c| c.function.name.as_str()).collect();
+        let names: Vec<&str> = turn
+            .tool_calls
+            .iter()
+            .map(|c| c.function.name.as_str())
+            .collect();
         assert_eq!(names, ["bash", "read_file"]);
     }
 
     #[test]
     fn fills_in_missing_ids_and_arguments() {
-        let turn = run(&[json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"bash"}}]}}]})]).unwrap();
+        let turn = run(&[
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"bash"}}]}}]}),
+        ])
+        .unwrap();
         assert!(!turn.tool_calls[0].id.is_empty());
         assert_eq!(turn.tool_calls[0].function.arguments, "{}");
     }
 
     #[test]
     fn reports_provider_errors() {
-        let err = run(&[json!({"error":{"message":"rate limited"}})]).err().unwrap();
+        let err = run(&[json!({"error":{"message":"rate limited"}})])
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("rate limited"));
     }
 
@@ -332,7 +375,10 @@ mod tests {
             tool_calls: vec![ToolCall {
                 id: "c1".into(),
                 kind: "function",
-                function: FunctionCall { name: "bash".into(), arguments: "{}".into() },
+                function: FunctionCall {
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
             }],
         };
         assert_eq!(

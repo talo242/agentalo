@@ -32,7 +32,9 @@ fn parse_args() -> Result<Args> {
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-p" | "--profile" => args.profile = Some(it.next().context("--profile needs a value")?),
+            "-p" | "--profile" => {
+                args.profile = Some(it.next().context("--profile needs a value")?)
+            }
             "-m" | "--model" => args.model = Some(it.next().context("--model needs a value")?),
             "-h" | "--help" => {
                 print!("{USAGE}");

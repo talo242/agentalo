@@ -80,7 +80,10 @@ impl App {
             spinner: 0,
             quit: false,
         };
-        app.info(format!("agentalo · profile {} · model {} · /help for commands", app.profile, app.model));
+        app.info(format!(
+            "agentalo · profile {} · model {} · /help for commands",
+            app.profile, app.model
+        ));
         app
     }
 
@@ -163,7 +166,10 @@ impl App {
         self.cancel = Some(cancel.clone());
         self.busy = true;
         self.scroll = 0;
-        let _ = self.commands.send(Cmd::User { text: text.to_owned(), cancel });
+        let _ = self.commands.send(Cmd::User {
+            text: text.to_owned(),
+            cancel,
+        });
     }
 
     fn command(&mut self, line: &str) {
@@ -215,8 +221,12 @@ impl App {
                 Some(Entry::Reasoning(t)) => t.push_str(&text),
                 _ => self.entries.push(Entry::Reasoning(text)),
             },
-            UiEvent::ToolCall { name, summary } => self.entries.push(Entry::ToolCall { name, summary }),
-            UiEvent::ToolResult { text, is_error } => self.entries.push(Entry::ToolResult { text, is_error }),
+            UiEvent::ToolCall { name, summary } => {
+                self.entries.push(Entry::ToolCall { name, summary })
+            }
+            UiEvent::ToolResult { text, is_error } => {
+                self.entries.push(Entry::ToolResult { text, is_error })
+            }
             UiEvent::Approval { reply } => self.approval = Some(reply),
             UiEvent::Usage(usage) => {
                 self.prompt_tokens += usage.prompt_tokens;
@@ -241,9 +251,12 @@ impl App {
     }
 
     fn render(&mut self, frame: &mut Frame) {
-        let [transcript_area, input_area, status_area] =
-            Layout::vertical([Constraint::Min(1), Constraint::Length(3), Constraint::Length(1)])
-                .areas(frame.area());
+        let [transcript_area, input_area, status_area] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
 
         // Transcript, pinned to the bottom unless the user scrolled up.
         let transcript = Paragraph::new(self.transcript_lines()).wrap(Wrap { trim: false });
@@ -255,7 +268,10 @@ impl App {
 
         // Input box. Its title says what Enter (or y/n) will do.
         let (title, color) = if self.approval.is_some() {
-            (" Run this command? y = yes · n = no ".to_owned(), Color::Yellow)
+            (
+                " Run this command? y = yes · n = no ".to_owned(),
+                Color::Yellow,
+            )
         } else if self.busy {
             (" Working… Esc to cancel ".to_owned(), Color::DarkGray)
         } else {
@@ -264,12 +280,19 @@ impl App {
         let inner_width = input_area.width.saturating_sub(2) as usize;
         let shown: String = {
             let flat = self.input.replace('\n', " ⏎ ");
-            let skip = flat.chars().count().saturating_sub(inner_width.saturating_sub(1));
+            let skip = flat
+                .chars()
+                .count()
+                .saturating_sub(inner_width.saturating_sub(1));
             flat.chars().skip(skip).collect()
         };
         let cursor_x = input_area.x + 1 + shown.chars().count() as u16;
         frame.render_widget(
-            Paragraph::new(shown).block(Block::bordered().title(title).border_style(Style::new().fg(color))),
+            Paragraph::new(shown).block(
+                Block::bordered()
+                    .title(title)
+                    .border_style(Style::new().fg(color)),
+            ),
             input_area,
         );
         if self.approval.is_none() {
@@ -292,7 +315,10 @@ impl App {
             format_count(self.prompt_tokens),
             format_count(self.completion_tokens),
         );
-        frame.render_widget(Paragraph::new(status).style(Style::new().fg(Color::DarkGray)), status_area);
+        frame.render_widget(
+            Paragraph::new(status).style(Style::new().fg(Color::DarkGray)),
+            status_area,
+        );
     }
 
     fn transcript_lines(&self) -> Vec<Line<'static>> {
@@ -304,7 +330,10 @@ impl App {
                     for (i, line) in text.lines().enumerate() {
                         let prefix = if i == 0 { "› " } else { "  " };
                         lines.push(Line::from(vec![
-                            Span::styled(prefix, Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                            Span::styled(
+                                prefix,
+                                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                            ),
                             Span::styled(clean(line), Style::new().add_modifier(Modifier::BOLD)),
                         ]));
                     }
@@ -326,22 +355,35 @@ impl App {
                     ]));
                 }
                 Entry::ToolResult { text, is_error } => {
-                    let style = if *is_error { Style::new().fg(Color::Red) } else { dim };
+                    let style = if *is_error {
+                        Style::new().fg(Color::Red)
+                    } else {
+                        dim
+                    };
                     let result_lines: Vec<&str> = text.lines().collect();
                     for (i, line) in result_lines.iter().take(RESULT_PREVIEW_LINES).enumerate() {
                         let prefix = if i == 0 { "  ⎿ " } else { "    " };
-                        lines.push(Line::from(vec![Span::styled(prefix, dim), Span::styled(clean(line), style)]));
+                        lines.push(Line::from(vec![
+                            Span::styled(prefix, dim),
+                            Span::styled(clean(line), style),
+                        ]));
                     }
                     if result_lines.len() > RESULT_PREVIEW_LINES {
                         let more = result_lines.len() - RESULT_PREVIEW_LINES;
                         lines.push(Line::styled(format!("    … {more} more lines"), dim));
                     }
                 }
-                Entry::Info(text) => lines.extend(text.lines().map(|l| Line::styled(clean(l), dim))),
+                Entry::Info(text) => {
+                    lines.extend(text.lines().map(|l| Line::styled(clean(l), dim)))
+                }
                 Entry::Error(text) => {
                     let red = Style::new().fg(Color::Red);
                     for (i, line) in text.lines().enumerate() {
-                        let line = if i == 0 { format!("error: {line}") } else { clean(line) };
+                        let line = if i == 0 {
+                            format!("error: {line}")
+                        } else {
+                            clean(line)
+                        };
                         lines.push(Line::styled(line, red));
                     }
                 }
@@ -354,7 +396,10 @@ impl App {
 
 /// Tabs and other control characters break the layout of the terminal grid.
 fn clean(line: &str) -> String {
-    line.replace('\t', "    ").chars().filter(|c| !c.is_control()).collect()
+    line.replace('\t', "    ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
 }
 
 fn format_count(n: u64) -> String {

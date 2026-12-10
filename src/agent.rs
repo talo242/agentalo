@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde_json::Value;
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender},
@@ -21,7 +21,10 @@ const MAX_STEPS: usize = 25;
 
 /// From the UI to the agent.
 pub enum Cmd {
-    User { text: String, cancel: CancellationToken },
+    User {
+        text: String,
+        cancel: CancellationToken,
+    },
     SetProfile(Profile),
     SetModel(String),
     Clear,
@@ -31,12 +34,23 @@ pub enum Cmd {
 pub enum UiEvent {
     AssistantDelta(String),
     ReasoningDelta(String),
-    ToolCall { name: String, summary: String },
-    ToolResult { text: String, is_error: bool },
+    ToolCall {
+        name: String,
+        summary: String,
+    },
+    ToolResult {
+        text: String,
+        is_error: bool,
+    },
     /// A bash command is waiting for the user's yes or no.
-    Approval { reply: oneshot::Sender<bool> },
+    Approval {
+        reply: oneshot::Sender<bool>,
+    },
     Usage(Usage),
-    ProfileChanged { name: String, model: String },
+    ProfileChanged {
+        name: String,
+        model: String,
+    },
     Info(String),
     Error(String),
     TurnDone,
@@ -50,7 +64,13 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(client: Client, events: UnboundedSender<UiEvent>) -> Self {
-        Self { client, messages: vec![Message::System { content: system_prompt() }], events }
+        Self {
+            client,
+            messages: vec![Message::System {
+                content: system_prompt(),
+            }],
+            events,
+        }
     }
 
     pub async fn run(mut self, mut commands: UnboundedReceiver<Cmd>) {
@@ -61,7 +81,9 @@ impl Agent {
                     self.repair_history();
                     match result {
                         Ok(()) => {}
-                        Err(e) if e.is::<Cancelled>() => self.send(UiEvent::Info("cancelled".into())),
+                        Err(e) if e.is::<Cancelled>() => {
+                            self.send(UiEvent::Info("cancelled".into()))
+                        }
                         Err(e) => self.send(UiEvent::Error(format!("{e:#}"))),
                     }
                     self.send(UiEvent::TurnDone);
@@ -74,7 +96,9 @@ impl Agent {
                             self.send_profile();
                         }
                         Ok(Err(e)) => self.send(UiEvent::Error(format!("{e:#}"))),
-                        Err(e) => self.send(UiEvent::Error(format!("switching profile failed: {e}"))),
+                        Err(e) => {
+                            self.send(UiEvent::Error(format!("switching profile failed: {e}")))
+                        }
                     }
                 }
                 Cmd::SetModel(model) => {
@@ -91,7 +115,10 @@ impl Agent {
         let tool_defs = tools::definitions();
 
         for _ in 0..MAX_STEPS {
-            let turn = self.client.stream_chat(&self.messages, &tool_defs, &self.events, cancel).await?;
+            let turn = self
+                .client
+                .stream_chat(&self.messages, &tool_defs, &self.events, cancel)
+                .await?;
             if let Some(usage) = turn.usage {
                 self.send(UiEvent::Usage(usage));
             }
@@ -104,7 +131,10 @@ impl Agent {
                 .iter()
                 .map(|call| {
                     serde_json::from_str(&call.function.arguments).map_err(|e| {
-                        format!("error: the arguments are not valid JSON ({e}): {}", call.function.arguments)
+                        format!(
+                            "error: the arguments are not valid JSON ({e}): {}",
+                            call.function.arguments
+                        )
                     })
                 })
                 .collect();
@@ -115,7 +145,10 @@ impl Agent {
                 }
             }
 
-            self.messages.push(Message::Assistant { content: turn.content, tool_calls: calls.clone() });
+            self.messages.push(Message::Assistant {
+                content: turn.content,
+                tool_calls: calls.clone(),
+            });
             if calls.is_empty() {
                 return Ok(());
             }
@@ -125,14 +158,25 @@ impl Agent {
                     Ok(args) => tools::summarize(&call.function.name, args),
                     Err(_) => "(invalid arguments)".into(),
                 };
-                self.send(UiEvent::ToolCall { name: call.function.name.clone(), summary });
+                self.send(UiEvent::ToolCall {
+                    name: call.function.name.clone(),
+                    summary,
+                });
 
                 let output = match args {
-                    Ok(args) => tools::execute(&call.function.name, &args, &self.events, cancel).await?,
+                    Ok(args) => {
+                        tools::execute(&call.function.name, &args, &self.events, cancel).await?
+                    }
                     Err(msg) => ToolOutput::error(msg),
                 };
-                self.send(UiEvent::ToolResult { text: output.text.clone(), is_error: output.is_error });
-                self.messages.push(Message::Tool { tool_call_id: call.id.clone(), content: output.text });
+                self.send(UiEvent::ToolResult {
+                    text: output.text.clone(),
+                    is_error: output.is_error,
+                });
+                self.messages.push(Message::Tool {
+                    tool_call_id: call.id.clone(),
+                    content: output.text,
+                });
             }
         }
         bail!("stopped after {MAX_STEPS} steps without a final answer")
@@ -141,15 +185,15 @@ impl Agent {
     /// After a cancel or an error, every tool call in the history still needs a
     /// result, or the next request is rejected.
     fn repair_history(&mut self) {
-        let Some(pos) = self
-            .messages
-            .iter()
-            .rposition(|m| matches!(m, Message::Assistant { tool_calls, .. } if !tool_calls.is_empty()))
-        else {
+        let Some(pos) = self.messages.iter().rposition(
+            |m| matches!(m, Message::Assistant { tool_calls, .. } if !tool_calls.is_empty()),
+        ) else {
             return;
         };
         let missing: Vec<String> = {
-            let Message::Assistant { tool_calls, .. } = &self.messages[pos] else { return };
+            let Message::Assistant { tool_calls, .. } = &self.messages[pos] else {
+                return;
+            };
             let answered: HashSet<&str> = self.messages[pos + 1..]
                 .iter()
                 .filter_map(|m| match m {
@@ -157,7 +201,11 @@ impl Agent {
                     _ => None,
                 })
                 .collect();
-            tool_calls.iter().filter(|c| !answered.contains(c.id.as_str())).map(|c| c.id.clone()).collect()
+            tool_calls
+                .iter()
+                .filter(|c| !answered.contains(c.id.as_str()))
+                .map(|c| c.id.clone())
+                .collect()
         };
         for id in missing {
             self.messages.push(Message::Tool {
@@ -180,7 +228,9 @@ impl Agent {
 }
 
 fn system_prompt() -> String {
-    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| "unknown".into());
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "unknown".into());
     format!(
         "You are agentalo, a coding assistant running in a terminal on {os}.\n\
          The working directory is {cwd}.\n\
