@@ -21,34 +21,64 @@ pub struct Profile {
     pub base_url: String,
     pub model: String,
     /// A shell command that prints the API key, e.g.
-    /// `op read op://Private/OpenRouter/credential` (1Password) or
-    /// `security find-generic-password -s openrouter -w` (macOS Keychain).
+    /// `op read op://Private/OpenRouter/credential` (1Password).
     /// The key then stays in agentalo's memory and never enters an environment.
     #[serde(default)]
     pub api_key_cmd: Option<String>,
     /// Name of an environment variable that holds the API key.
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// Account name of a macOS Keychain item (service `agentalo`) holding the
+    /// API key, as stored by `agentalo login`. Tried before `api_key_env`.
+    #[serde(default)]
+    pub api_key_keychain: Option<String>,
 }
 
 impl Profile {
     /// Blocking: `api_key_cmd` may wait for Touch ID or a password prompt.
     pub fn api_key(&self) -> Result<Option<String>> {
-        match (&self.api_key_cmd, &self.api_key_env) {
-            (Some(_), Some(_)) => {
+        self.api_key_with(crate::keychain::get)
+    }
+
+    fn api_key_with(
+        &self,
+        keychain: impl Fn(&str) -> Result<Option<String>>,
+    ) -> Result<Option<String>> {
+        if let Some(cmd) = &self.api_key_cmd {
+            if self.api_key_env.is_some() || self.api_key_keychain.is_some() {
                 bail!(
-                    "profile '{}' sets both api_key_cmd and api_key_env; keep one",
+                    "profile '{}' sets api_key_cmd together with api_key_env or api_key_keychain; keep one",
+                    self.name
+                );
+            }
+            return run_key_command(&self.name, cmd).map(Some);
+        }
+        if let Some(account) = &self.api_key_keychain
+            && let Some(key) = keychain(account)?
+        {
+            return Ok(Some(key));
+        }
+        if let Some(var) = &self.api_key_env
+            && let Ok(key) = std::env::var(var)
+        {
+            return Ok(Some(key));
+        }
+        match (&self.api_key_keychain, &self.api_key_env) {
+            (None, None) => Ok(None),
+            (Some(_), env) => {
+                let or_env = env
+                    .as_ref()
+                    .map(|var| format!(" or set ${var}"))
+                    .unwrap_or_default();
+                bail!(
+                    "profile '{}' is not signed in: run `agentalo login`{or_env}",
                     self.name
                 )
             }
-            (Some(cmd), None) => run_key_command(&self.name, cmd).map(Some),
-            (None, Some(var)) => std::env::var(var).map(Some).with_context(|| {
-                format!(
-                    "profile '{}' needs an API key: set the {var} environment variable",
-                    self.name
-                )
-            }),
-            (None, None) => Ok(None),
+            (None, Some(var)) => bail!(
+                "profile '{}' needs an API key: set the {var} environment variable",
+                self.name
+            ),
         }
     }
 }
@@ -102,6 +132,7 @@ fn builtin_profiles() -> [(&'static str, Profile); 2] {
                 model: "qwen3:4b".into(),
                 api_key_cmd: None,
                 api_key_env: None,
+                api_key_keychain: None,
             },
         ),
         (
@@ -112,6 +143,7 @@ fn builtin_profiles() -> [(&'static str, Profile); 2] {
                 model: "qwen/qwen3-coder".into(),
                 api_key_cmd: None,
                 api_key_env: Some("OPENROUTER_API_KEY".into()),
+                api_key_keychain: Some("openrouter".into()),
             },
         ),
     ]
@@ -119,18 +151,20 @@ fn builtin_profiles() -> [(&'static str, Profile); 2] {
 
 impl Config {
     pub fn load() -> Result<Self> {
-        let mut config = match config_path() {
+        match config_path() {
             Some(path) if path.exists() => {
                 let text = std::fs::read_to_string(&path)
                     .with_context(|| format!("could not read {}", path.display()))?;
-                toml::from_str(&text)
-                    .with_context(|| format!("invalid config in {}", path.display()))?
+                Self::load_from_str(&text)
+                    .with_context(|| format!("invalid config in {}", path.display()))
             }
-            _ => Config {
-                default_profile: default_profile(),
-                profiles: BTreeMap::new(),
-            },
-        };
+            _ => Self::load_from_str(""),
+        }
+    }
+
+    /// Parse config text, add the built-in profiles and set profile names.
+    pub fn load_from_str(text: &str) -> Result<Self> {
+        let mut config: Config = toml::from_str(text)?;
         for (name, profile) in builtin_profiles() {
             config.profiles.entry(name.to_owned()).or_insert(profile);
         }
@@ -164,20 +198,21 @@ fn config_path() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    fn profile(cmd: Option<&str>, env: Option<&str>) -> Profile {
+    fn profile(cmd: Option<&str>, env: Option<&str>, keychain: Option<&str>) -> Profile {
         Profile {
             name: "test".into(),
             base_url: String::new(),
             model: String::new(),
             api_key_cmd: cmd.map(Into::into),
             api_key_env: env.map(Into::into),
+            api_key_keychain: keychain.map(Into::into),
         }
     }
 
     #[test]
     fn api_key_cmd_output_is_trimmed() {
         assert_eq!(
-            profile(Some("printf ' sk-123\\n'"), None)
+            profile(Some("printf ' sk-123\\n'"), None, None)
                 .api_key()
                 .unwrap()
                 .as_deref(),
@@ -187,7 +222,7 @@ mod tests {
 
     #[test]
     fn api_key_cmd_failure_includes_stderr() {
-        let err = profile(Some("echo 'not signed in' >&2; exit 1"), None)
+        let err = profile(Some("echo 'not signed in' >&2; exit 1"), None, None)
             .api_key()
             .unwrap_err();
         assert!(format!("{err:#}").contains("not signed in"));
@@ -195,12 +230,12 @@ mod tests {
 
     #[test]
     fn api_key_cmd_must_print_something() {
-        assert!(profile(Some("true"), None).api_key().is_err());
+        assert!(profile(Some("true"), None, None).api_key().is_err());
     }
 
     #[test]
     fn cmd_and_env_are_exclusive() {
-        assert!(profile(Some("echo x"), Some("X")).api_key().is_err());
+        assert!(profile(Some("echo x"), Some("X"), None).api_key().is_err());
     }
 
     #[test]
@@ -210,5 +245,47 @@ mod tests {
         )
         .unwrap();
         assert!(config.profiles["openrouter"].api_key_cmd.is_some());
+    }
+
+    fn found(_: &str) -> Result<Option<String>> {
+        Ok(Some("sk-kc".into()))
+    }
+    fn missing(_: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    #[test]
+    fn keychain_wins_over_env() {
+        let p = profile(None, Some("PATH"), Some("openrouter"));
+        assert_eq!(p.api_key_with(found).unwrap().as_deref(), Some("sk-kc"));
+    }
+
+    #[test]
+    fn keychain_missing_falls_back_to_env() {
+        let p = profile(None, Some("PATH"), Some("openrouter"));
+        assert_eq!(p.api_key_with(missing).unwrap(), std::env::var("PATH").ok());
+    }
+
+    #[test]
+    fn keychain_missing_and_no_env_says_login() {
+        let p = profile(None, Some("AGENTALO_SURELY_UNSET"), Some("openrouter"));
+        assert!(format!("{:#}", p.api_key_with(missing).unwrap_err()).contains("agentalo login"));
+    }
+
+    #[test]
+    fn cmd_and_keychain_are_exclusive() {
+        assert!(
+            profile(Some("echo x"), None, Some("openrouter"))
+                .api_key_with(found)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn builtin_openrouter_uses_keychain_then_env() {
+        let c = Config::load_from_str("").unwrap();
+        let p = &c.profiles["openrouter"];
+        assert_eq!(p.api_key_keychain.as_deref(), Some("openrouter"));
+        assert_eq!(p.api_key_env.as_deref(), Some("OPENROUTER_API_KEY"));
     }
 }
