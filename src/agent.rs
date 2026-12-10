@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use anyhow::{bail, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use tokio::sync::{
     mpsc::{UnboundedReceiver, UnboundedSender},
@@ -15,14 +15,21 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Profile;
 use crate::llm::{Cancelled, Client, Message, Usage};
 use crate::tools::{self, ToolOutput};
+use crate::{keychain, oauth};
 
 /// Stops a turn in which the model keeps calling tools without finishing.
 const MAX_STEPS: usize = 25;
 
 /// From the UI to the agent.
 pub enum Cmd {
-    User { text: String, cancel: CancellationToken },
+    User {
+        text: String,
+        cancel: CancellationToken,
+    },
     SetProfile(Profile),
+    Login {
+        cancel: CancellationToken,
+    },
     SetModel(String),
     Clear,
 }
@@ -31,12 +38,23 @@ pub enum Cmd {
 pub enum UiEvent {
     AssistantDelta(String),
     ReasoningDelta(String),
-    ToolCall { name: String, summary: String },
-    ToolResult { text: String, is_error: bool },
+    ToolCall {
+        name: String,
+        summary: String,
+    },
+    ToolResult {
+        text: String,
+        is_error: bool,
+    },
     /// A bash command is waiting for the user's yes or no.
-    Approval { reply: oneshot::Sender<bool> },
+    Approval {
+        reply: oneshot::Sender<bool>,
+    },
     Usage(Usage),
-    ProfileChanged { name: String, model: String },
+    ProfileChanged {
+        name: String,
+        model: String,
+    },
     Info(String),
     Error(String),
     TurnDone,
@@ -50,7 +68,13 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(client: Client, events: UnboundedSender<UiEvent>) -> Self {
-        Self { client, messages: vec![Message::System { content: system_prompt() }], events }
+        Self {
+            client,
+            messages: vec![Message::System {
+                content: system_prompt(),
+            }],
+            events,
+        }
     }
 
     pub async fn run(mut self, mut commands: UnboundedReceiver<Cmd>) {
@@ -61,7 +85,9 @@ impl Agent {
                     self.repair_history();
                     match result {
                         Ok(()) => {}
-                        Err(e) if e.is::<Cancelled>() => self.send(UiEvent::Info("cancelled".into())),
+                        Err(e) if e.is::<Cancelled>() => {
+                            self.send(UiEvent::Info("cancelled".into()))
+                        }
                         Err(e) => self.send(UiEvent::Error(format!("{e:#}"))),
                     }
                     self.send(UiEvent::TurnDone);
@@ -74,8 +100,19 @@ impl Agent {
                             self.send_profile();
                         }
                         Ok(Err(e)) => self.send(UiEvent::Error(format!("{e:#}"))),
-                        Err(e) => self.send(UiEvent::Error(format!("switching profile failed: {e}"))),
+                        Err(e) => {
+                            self.send(UiEvent::Error(format!("switching profile failed: {e}")))
+                        }
                     }
+                }
+                Cmd::Login { cancel } => {
+                    tokio::select! {
+                        _ = self.login() => {}
+                        _ = cancel.cancelled() => {
+                            self.send(UiEvent::Info("sign-in cancelled".into()));
+                        }
+                    }
+                    self.send(UiEvent::TurnDone);
                 }
                 Cmd::SetModel(model) => {
                     self.client.profile.model = model;
@@ -91,7 +128,10 @@ impl Agent {
         let tool_defs = tools::definitions();
 
         for _ in 0..MAX_STEPS {
-            let turn = self.client.stream_chat(&self.messages, &tool_defs, &self.events, cancel).await?;
+            let turn = self
+                .client
+                .stream_chat(&self.messages, &tool_defs, &self.events, cancel)
+                .await?;
             if let Some(usage) = turn.usage {
                 self.send(UiEvent::Usage(usage));
             }
@@ -104,7 +144,10 @@ impl Agent {
                 .iter()
                 .map(|call| {
                     serde_json::from_str(&call.function.arguments).map_err(|e| {
-                        format!("error: the arguments are not valid JSON ({e}): {}", call.function.arguments)
+                        format!(
+                            "error: the arguments are not valid JSON ({e}): {}",
+                            call.function.arguments
+                        )
                     })
                 })
                 .collect();
@@ -115,7 +158,10 @@ impl Agent {
                 }
             }
 
-            self.messages.push(Message::Assistant { content: turn.content, tool_calls: calls.clone() });
+            self.messages.push(Message::Assistant {
+                content: turn.content,
+                tool_calls: calls.clone(),
+            });
             if calls.is_empty() {
                 return Ok(());
             }
@@ -125,14 +171,25 @@ impl Agent {
                     Ok(args) => tools::summarize(&call.function.name, args),
                     Err(_) => "(invalid arguments)".into(),
                 };
-                self.send(UiEvent::ToolCall { name: call.function.name.clone(), summary });
+                self.send(UiEvent::ToolCall {
+                    name: call.function.name.clone(),
+                    summary,
+                });
 
                 let output = match args {
-                    Ok(args) => tools::execute(&call.function.name, &args, &self.events, cancel).await?,
+                    Ok(args) => {
+                        tools::execute(&call.function.name, &args, &self.events, cancel).await?
+                    }
                     Err(msg) => ToolOutput::error(msg),
                 };
-                self.send(UiEvent::ToolResult { text: output.text.clone(), is_error: output.is_error });
-                self.messages.push(Message::Tool { tool_call_id: call.id.clone(), content: output.text });
+                self.send(UiEvent::ToolResult {
+                    text: output.text.clone(),
+                    is_error: output.is_error,
+                });
+                self.messages.push(Message::Tool {
+                    tool_call_id: call.id.clone(),
+                    content: output.text,
+                });
             }
         }
         bail!("stopped after {MAX_STEPS} steps without a final answer")
@@ -141,15 +198,15 @@ impl Agent {
     /// After a cancel or an error, every tool call in the history still needs a
     /// result, or the next request is rejected.
     fn repair_history(&mut self) {
-        let Some(pos) = self
-            .messages
-            .iter()
-            .rposition(|m| matches!(m, Message::Assistant { tool_calls, .. } if !tool_calls.is_empty()))
-        else {
+        let Some(pos) = self.messages.iter().rposition(
+            |m| matches!(m, Message::Assistant { tool_calls, .. } if !tool_calls.is_empty()),
+        ) else {
             return;
         };
         let missing: Vec<String> = {
-            let Message::Assistant { tool_calls, .. } = &self.messages[pos] else { return };
+            let Message::Assistant { tool_calls, .. } = &self.messages[pos] else {
+                return;
+            };
             let answered: HashSet<&str> = self.messages[pos + 1..]
                 .iter()
                 .filter_map(|m| match m {
@@ -157,7 +214,11 @@ impl Agent {
                     _ => None,
                 })
                 .collect();
-            tool_calls.iter().filter(|c| !answered.contains(c.id.as_str())).map(|c| c.id.clone()).collect()
+            tool_calls
+                .iter()
+                .filter(|c| !answered.contains(c.id.as_str()))
+                .map(|c| c.id.clone())
+                .collect()
         };
         for id in missing {
             self.messages.push(Message::Tool {
@@ -171,16 +232,61 @@ impl Agent {
         let _ = self.events.send(event);
     }
 
+    /// Browser sign-in, then save the key and rebuild the client so it takes effect now.
+    async fn login(&mut self) {
+        let events = self.events.clone();
+        let key = match oauth::login(move |s| {
+            let _ = events.send(UiEvent::Info(s));
+        })
+        .await
+        {
+            Ok(key) => key,
+            Err(e) => return self.send(UiEvent::Error(format!("{e:#}"))),
+        };
+        // Both of these shell out to `security`, so keep them off the async threads.
+        let profile = self.client.profile.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            keychain::set("openrouter", &key).context(keychain::NOT_SAVED)?;
+            Client::new(profile)
+        })
+        .await;
+        match result {
+            Ok(Ok(client)) => {
+                self.client = client;
+                self.send(UiEvent::Info("signed in; key saved to the Keychain".into()));
+                if self.client.profile.name != "openrouter" {
+                    self.send(UiEvent::Info(
+                        "switch with /profile openrouter to use it".into(),
+                    ));
+                }
+                self.send_profile();
+            }
+            Ok(Err(e)) => self.send(UiEvent::Error(format!("{e:#}"))),
+            Err(e) => self.send(UiEvent::Error(format!("sign-in failed: {e}"))),
+        }
+    }
+
     fn send_profile(&self) {
         self.send(UiEvent::ProfileChanged {
             name: self.client.profile.name.clone(),
             model: self.client.profile.model.clone(),
         });
+        if !self.client.signed_in() {
+            self.send(not_signed_in_notice(&self.client.profile.name));
+        }
     }
 }
 
+pub fn not_signed_in_notice(profile: &str) -> UiEvent {
+    UiEvent::Info(format!(
+        "profile {profile} is not signed in: type /login to sign in to OpenRouter"
+    ))
+}
+
 fn system_prompt() -> String {
-    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|_| "unknown".into());
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "unknown".into());
     format!(
         "You are agentalo, a coding assistant running in a terminal on {os}.\n\
          The working directory is {cwd}.\n\

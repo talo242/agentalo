@@ -1,0 +1,13 @@
+#!/bin/sh
+# Checks formatting and lints before each commit. Enable once per clone:
+#   git config core.hooksPath .githooks
+# Fix formatting with `cargo fmt`. Skip in an emergency with `git commit --no-verify`.
+set -e
+
+if ! cargo fmt --check >/dev/null 2>&1; then
+    echo "pre-commit: code is not formatted. Run 'cargo fmt' and stage the changes." >&2
+    cargo fmt --check 2>&1 | grep '^Diff in' >&2 || true
+    exit 1
+fi
+
+cargo clippy --quiet --all-targets -- -D warnings

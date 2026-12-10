@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -27,11 +27,17 @@ pub struct ToolOutput {
 
 impl ToolOutput {
     fn ok(text: impl Into<String>) -> Self {
-        Self { text: text.into(), is_error: false }
+        Self {
+            text: text.into(),
+            is_error: false,
+        }
     }
 
     pub fn error(text: impl Into<String>) -> Self {
-        Self { text: text.into(), is_error: true }
+        Self {
+            text: text.into(),
+            is_error: true,
+        }
     }
 }
 
@@ -107,7 +113,9 @@ async fn read_file(args: &Value) -> ToolOutput {
         return ToolOutput::error("error: missing required string argument 'path'");
     };
     let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
-    let limit = args["limit"].as_u64().map_or(READ_DEFAULT_LIMIT, |l| l.max(1) as usize);
+    let limit = args["limit"]
+        .as_u64()
+        .map_or(READ_DEFAULT_LIMIT, |l| l.max(1) as usize);
 
     let bytes = match tokio::fs::read(path).await {
         Ok(bytes) => bytes,
@@ -123,7 +131,9 @@ async fn read_file(args: &Value) -> ToolOutput {
         return ToolOutput::ok("(empty file)");
     }
     if offset > total {
-        return ToolOutput::error(format!("error: offset {offset} is past the end ({total} lines)"));
+        return ToolOutput::error(format!(
+            "error: offset {offset} is past the end ({total} lines)"
+        ));
     }
 
     let mut out = String::new();
@@ -133,7 +143,10 @@ async fn read_file(args: &Value) -> ToolOutput {
         let _ = writeln!(out, "{:>6}\t{line}", i + 1);
     }
     if end < total {
-        let _ = write!(out, "… showing lines {offset}-{end} of {total}; use offset to read more");
+        let _ = write!(
+            out,
+            "… showing lines {offset}-{end} of {total}; use offset to read more"
+        );
     }
     ToolOutput::ok(truncate(&out, MAX_OUTPUT_BYTES))
 }
@@ -144,7 +157,9 @@ async fn bash(
     cancel: &CancellationToken,
 ) -> Result<ToolOutput> {
     let Some(command) = args["command"].as_str() else {
-        return Ok(ToolOutput::error("error: missing required string argument 'command'"));
+        return Ok(ToolOutput::error(
+            "error: missing required string argument 'command'",
+        ));
     };
 
     // Ask the user before running anything.
@@ -190,7 +205,7 @@ async fn bash(
             return Ok(ToolOutput::error(format!(
                 "error: the command timed out after {}s and was killed",
                 BASH_TIMEOUT.as_secs()
-            )))
+            )));
         }
         Ok(Err(e)) => return Ok(ToolOutput::error(format!("error: {e}"))),
         Ok(Ok(output)) => output,
@@ -215,7 +230,10 @@ async fn bash(
     if text.trim().is_empty() {
         text = "(no output)".into();
     }
-    Ok(ToolOutput { text: truncate(&text, MAX_OUTPUT_BYTES), is_error: !output.status.success() })
+    Ok(ToolOutput {
+        text: truncate(&text, MAX_OUTPUT_BYTES),
+        is_error: !output.status.success(),
+    })
 }
 
 /// Environment variables that look like credentials, including 1Password CLI
@@ -223,9 +241,16 @@ async fn bash(
 fn is_secret_var(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     name.starts_with("OP_")
-        || ["API_KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
-            .iter()
-            .any(|part| name.contains(part))
+        || [
+            "API_KEY",
+            "APIKEY",
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "CREDENTIAL",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -236,7 +261,11 @@ fn truncate(s: &str, max: usize) -> String {
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}\n… [output truncated: {} more bytes]", &s[..end], s.len() - end)
+    format!(
+        "{}\n… [output truncated: {} more bytes]",
+        &s[..end],
+        s.len() - end
+    )
 }
 
 #[cfg(test)]
@@ -246,7 +275,12 @@ mod tests {
 
     #[test]
     fn recognizes_secret_variables() {
-        for name in ["OPENROUTER_API_KEY", "GITHUB_TOKEN", "OP_SESSION_my", "aws_secret_access_key"] {
+        for name in [
+            "OPENROUTER_API_KEY",
+            "GITHUB_TOKEN",
+            "OP_SESSION_my",
+            "aws_secret_access_key",
+        ] {
             assert!(is_secret_var(name), "{name}");
         }
         for name in ["PATH", "HOME", "LANG", "TERM"] {

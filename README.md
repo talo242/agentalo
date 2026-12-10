@@ -18,10 +18,14 @@ cargo run
 **Hosted (OpenRouter)**
 
 ```sh
-export OPENROUTER_API_KEY=sk-or-...
-cargo run -- --profile openrouter
+cargo run -- login                 # sign in in the browser; saves the key to the Keychain
+cargo run -- -p openrouter
 cargo run -- -p openrouter -m qwen/qwen3-coder:free   # free tier, rate-limited
 ```
+
+Instead of `login`, you can set `OPENROUTER_API_KEY`. `cargo run -- logout`
+removes the saved key from the Keychain; to revoke the key itself, go to
+https://openrouter.ai/keys.
 
 ## Keys and commands
 
@@ -33,6 +37,7 @@ cargo run -- -p openrouter -m qwen/qwen3-coder:free   # free tier, rate-limited
 | PgUp/PgDn, ↑/↓, End | scroll the transcript |
 | `/model <name>` | switch model |
 | `/profile [name]` | switch profile, or list them |
+| `/login` | sign in to OpenRouter (saves the key to the Keychain) |
 | `/clear` | new conversation |
 
 ## Config
@@ -44,30 +49,34 @@ defined here replace built-in ones of the same name.
 ```toml
 default_profile = "openrouter"
 
-[profiles.openrouter]
-base_url = "https://openrouter.ai/api/v1"
-model = "qwen/qwen3-coder"
-api_key_cmd = "op read op://Private/OpenRouter/credential"
-
 [profiles.lmstudio]
 base_url = "http://localhost:1234/v1"
 model = "qwen3-4b"
+api_key_env = "LMSTUDIO_API_KEY"
 ```
+
+The built-in `openrouter` profile reads its key from the Keychain and falls
+back to `OPENROUTER_API_KEY`. A profile in the config file replaces the
+built-in one wholesale, so a custom `[profiles.openrouter]` must set
+`api_key_keychain = "openrouter"` itself to use the saved key.
 
 ### API keys
 
-A profile gets its key in one of two ways:
+A profile gets its key from:
 
-- `api_key_cmd` (recommended): a command that prints the key. agentalo runs
-  it at startup, before the TUI opens, and again on `/profile`. The key stays
-  in agentalo's memory and is never put in an environment variable.
-  - 1Password: `op read op://<vault>/<item>/<field>`. Install the CLI
-    (`brew install 1password-cli`) and turn on Settings → Developer →
-    "Integrate with 1Password CLI" so it unlocks with Touch ID. In the app,
-    open the item's field menu and choose "Copy Secret Reference" to get the
-    exact reference.
-  - macOS Keychain: `security find-generic-password -s openrouter -w`.
+- `api_key_keychain`: the account name of a macOS Keychain item with service
+  `agentalo`. `agentalo login` saves the OpenRouter key as account
+  `openrouter`. If no key is found, agentalo says the profile is not signed
+  in and to run `agentalo login`.
+- `api_key_cmd`: a command that prints the key. agentalo runs it at startup,
+  before the TUI opens, and again on `/profile`. The key stays in agentalo's
+  memory and is never put in an environment variable. For example, from the
+  Keychain: `security find-generic-password -s openrouter -w`. Use it on its
+  own, not together with `api_key_keychain` or `api_key_env`.
 - `api_key_env`: the name of an environment variable that holds the key.
+
+`api_key_keychain` and `api_key_env` can be combined: the Keychain is tried
+first, then the variable.
 
 The `bash` tool removes environment variables that look like credentials
 (`*API_KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*CREDENTIAL*`, `OP_*`)
@@ -78,9 +87,22 @@ conversation.
 
 - `src/main.rs`: arguments, startup, terminal setup
 - `src/config.rs`: profiles and the config file
+- `src/keychain.rs`: reads, saves and deletes the key in the macOS Keychain
+- `src/oauth.rs`: OpenRouter browser sign-in (OAuth with PKCE)
 - `src/llm.rs`: OpenAI-compatible streaming client (SSE parsing, putting tool calls back together)
 - `src/agent.rs`: the agent loop: model → tools → model, cancellation, history repair
 - `src/tools.rs`: tool schemas and implementations
 - `src/app.rs`: the TUI
 
 To add a tool, add its schema in `tools::definitions()` and a branch in `tools::execute()`.
+
+## Development
+
+A pre-commit hook checks formatting (`cargo fmt --check`) and lints
+(`cargo clippy --all-targets -- -D warnings`). Turn it on once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+If it fails on formatting, run `cargo fmt` and stage the result.
