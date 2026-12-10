@@ -3,6 +3,7 @@ mod app;
 mod config;
 mod keychain;
 mod llm;
+mod oauth;
 mod tools;
 
 use anyhow::{Context, Result, bail};
