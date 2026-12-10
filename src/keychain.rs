@@ -2,8 +2,6 @@
 //! `/usr/bin/security`. Reads and deletes pass only service and account in
 //! argv; writes feed the command line (with the key) to `security -i` on
 //! stdin, so the key never shows up in `ps` or an environment.
-// Nothing calls this yet; a later task wires it into sign-in.
-#![allow(dead_code)]
 
 use std::io::Write;
 use std::process::{Command, Stdio};

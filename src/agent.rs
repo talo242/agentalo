@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Profile;
 use crate::llm::{Cancelled, Client, Message, Usage};
 use crate::tools::{self, ToolOutput};
+use crate::{keychain, oauth};
 
 /// Stops a turn in which the model keeps calling tools without finishing.
 const MAX_STEPS: usize = 25;
@@ -26,6 +27,7 @@ pub enum Cmd {
         cancel: CancellationToken,
     },
     SetProfile(Profile),
+    Login,
     SetModel(String),
     Clear,
 }
@@ -101,6 +103,7 @@ impl Agent {
                         }
                     }
                 }
+                Cmd::Login => self.login().await,
                 Cmd::SetModel(model) => {
                     self.client.profile.model = model;
                     self.send_profile();
@@ -217,6 +220,35 @@ impl Agent {
 
     fn send(&self, event: UiEvent) {
         let _ = self.events.send(event);
+    }
+
+    /// Browser sign-in, then save the key and rebuild the client so it takes effect now.
+    async fn login(&mut self) {
+        let events = self.events.clone();
+        let key = match oauth::login(move |s| {
+            let _ = events.send(UiEvent::Info(s));
+        })
+        .await
+        {
+            Ok(key) => key,
+            Err(e) => return self.send(UiEvent::Error(format!("{e:#}"))),
+        };
+        // Both of these shell out to `security`, so keep them off the async threads.
+        let profile = self.client.profile.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            keychain::set("openrouter", &key)?;
+            Client::new(profile)
+        })
+        .await;
+        match result {
+            Ok(Ok(client)) => {
+                self.client = client;
+                self.send(UiEvent::Info("signed in; key saved to the Keychain".into()));
+                self.send_profile();
+            }
+            Ok(Err(e)) => self.send(UiEvent::Error(format!("{e:#}"))),
+            Err(e) => self.send(UiEvent::Error(format!("sign-in failed: {e}"))),
+        }
     }
 
     fn send_profile(&self) {

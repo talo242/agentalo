@@ -28,6 +28,7 @@ const RESULT_PREVIEW_LINES: usize = 6;
 const HELP: &str = "\
 /model <name>     switch model in the current profile
 /profile <name>   switch profile (no name: list them)
+/login            sign in to OpenRouter (saves key to Keychain)
 /clear            start a new conversation
 /quit             exit
 Enter send · Esc cancel · PgUp/PgDn/↑/↓ scroll · End jump to bottom · Ctrl-U clear input · Ctrl-C cancel or quit";
@@ -180,6 +181,9 @@ impl App {
         match name {
             "quit" | "exit" | "q" => self.quit = true,
             "help" => self.info(HELP),
+            "login" => {
+                let _ = self.commands.send(Cmd::Login);
+            }
             "clear" => {
                 self.entries.clear();
                 let _ = self.commands.send(Cmd::Clear);

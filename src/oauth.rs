@@ -1,8 +1,6 @@
 //! OpenRouter browser sign-in: OAuth PKCE with a loopback callback on
 //! 127.0.0.1. The returned key is handed back to the caller; nothing here
 //! stores it or puts it in argv or the environment.
-// Nothing calls `login` yet; Task 4 wires it in and removes this allow.
-#![allow(dead_code)]
 
 use std::time::Duration;
 
