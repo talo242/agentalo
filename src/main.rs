@@ -23,7 +23,7 @@ usage: agentalo [--profile <name>] [--model <name>]
        agentalo login     sign in to OpenRouter in the browser; saves the key to the Keychain
        agentalo logout    remove the OpenRouter key from the Keychain
 
-  -p, --profile   ollama, openrouter, or one from ./agentalo.toml or ~/.config/agentalo/config.toml
+  -p, --profile   openrouter (default), or one from ./agentalo.toml or ~/.config/agentalo/config.toml
   -m, --model     override the profile's model
 ";
 
@@ -118,7 +118,7 @@ mod tests {
     fn parses_login_and_logout() {
         let a = parse_args_from(["login".to_string()].into_iter()).unwrap();
         assert_eq!(a.command.as_deref(), Some("login"));
-        let a = parse_args_from(["-p", "ollama"].map(String::from).into_iter()).unwrap();
+        let a = parse_args_from(["-p", "openrouter"].map(String::from).into_iter()).unwrap();
         assert_eq!(a.command, None);
         assert!(parse_args_from(["bogus".to_string()].into_iter()).is_err());
     }

@@ -6,21 +6,12 @@ OpenAI-compatible APIs, and a tool loop with `read_file` and `bash`. Each
 
 ## Run it
 
-**Local (Ollama)**
-
-```sh
-brew install ollama
-OLLAMA_CONTEXT_LENGTH=16384 ollama serve   # the default context is too small for an agent
-ollama pull qwen3:4b                       # in another terminal
-cargo run
-```
-
-**Hosted (OpenRouter)**
+agentalo talks to OpenRouter.
 
 ```sh
 cargo run -- login                 # sign in in the browser; saves the key to the Keychain
-cargo run -- -p openrouter
-cargo run -- -p openrouter -m qwen/qwen3-coder:free   # free tier, rate-limited
+cargo run
+cargo run -- -m qwen/qwen3-coder:free   # free tier, rate-limited
 ```
 
 Instead of `login`, you can set `OPENROUTER_API_KEY`. `cargo run -- logout`
@@ -47,7 +38,7 @@ directory you start it from) and `~/.config/agentalo/config.toml`. Profiles
 defined here replace built-in ones of the same name.
 
 ```toml
-default_profile = "openrouter"
+default_profile = "lmstudio"
 
 [profiles.lmstudio]
 base_url = "http://localhost:1234/v1"
