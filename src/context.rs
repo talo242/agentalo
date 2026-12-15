@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 use url::Url;
 
 use crate::config::Profile;
+use crate::llm::Message;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowSource {
@@ -178,6 +179,132 @@ impl WindowFinder {
     async fn ollama_window(&self, origin: &str, model: &str) -> Option<u64> {
         let url = Url::parse(&format!("{origin}/api/ps")).ok()?;
         parse_ollama_ps(&self.get_json(url).await?, model)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Breakdown {
+    pub system: u64,
+    pub tools: u64,
+    pub user: u64,
+    pub assistant: u64,
+    pub tool_results: u64,
+}
+
+fn tokens(s: &str) -> u64 {
+    (s.chars().count() as u64).div_ceil(4)
+}
+
+/// Rough token estimate (ceil(chars / 4)) sorted by role.
+pub fn estimate(messages: &[Message], tool_defs: &Value) -> Breakdown {
+    let mut b = Breakdown {
+        tools: tokens(&serde_json::to_string(tool_defs).unwrap_or_default()),
+        ..Breakdown::default()
+    };
+    for m in messages {
+        match m {
+            Message::System { content } => b.system += tokens(content),
+            Message::User { content } => b.user += tokens(content),
+            Message::Assistant {
+                content,
+                tool_calls,
+            } => {
+                b.assistant += tokens(content);
+                if !tool_calls.is_empty() {
+                    b.assistant += tokens(&serde_json::to_string(tool_calls).unwrap_or_default());
+                }
+            }
+            Message::Tool { content, .. } => b.tool_results += tokens(content),
+        }
+    }
+    b
+}
+
+impl Breakdown {
+    pub fn total(&self) -> u64 {
+        self.system + self.tools + self.user + self.assistant + self.tool_results
+    }
+
+    /// Rescale the parts so they sum to `total` exactly: each share is floored
+    /// and the leftover goes to the largest part.
+    pub fn scaled_to(&self, total: u64) -> Breakdown {
+        let sum = self.total();
+        if sum == 0 {
+            return Breakdown::default();
+        }
+        let share = |p: u64| (p as u128 * total as u128 / sum as u128) as u64;
+        let mut s = Breakdown {
+            system: share(self.system),
+            tools: share(self.tools),
+            user: share(self.user),
+            assistant: share(self.assistant),
+            tool_results: share(self.tool_results),
+        };
+        let leftover = total - s.total();
+        let largest = [
+            self.system,
+            self.tools,
+            self.user,
+            self.assistant,
+            self.tool_results,
+        ]
+        .iter()
+        .enumerate()
+        .rev()
+        .max_by_key(|(_, v)| **v)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+        match largest {
+            0 => s.system += leftover,
+            1 => s.tools += leftover,
+            2 => s.user += leftover,
+            3 => s.assistant += leftover,
+            _ => s.tool_results += leftover,
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Level {
+    Normal,
+    Warn,
+    Critical,
+}
+
+/// Round-to-nearest `num / den` in integers.
+fn div_round(num: u128, den: u128) -> u128 {
+    (num * 2 + den) / (den * 2)
+}
+
+/// Status-bar gauge text and its severity.
+pub fn gauge(used: u64, estimated: bool, window: Option<u64>) -> (String, Level) {
+    let count = format!("{}{}", if estimated { "~" } else { "" }, format_count(used));
+    let Some(w) = window.filter(|w| *w > 0) else {
+        return (format!("ctx {count}/?"), Level::Normal);
+    };
+    let (u, wd) = (used as u128, w as u128);
+    let cells = div_round(u * 10, wd).min(10) as usize;
+    let pct = div_round(u * 100, wd);
+    let level = if u * 10 >= wd * 9 {
+        Level::Critical
+    } else if u * 10 >= wd * 7 {
+        Level::Warn
+    } else {
+        Level::Normal
+    };
+    let bar = format!("{}{}", "█".repeat(cells), "░".repeat(10 - cells));
+    (
+        format!("ctx {bar} {pct}% {count}/{}", format_count(w)),
+        level,
+    )
+}
+
+pub fn format_count(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1_000.0),
+        _ => format!("{:.2}M", n as f64 / 1_000_000.0),
     }
 }
 
@@ -360,5 +487,77 @@ mod tests {
         assert_eq!(WindowSource::LmStudio.label(), "LM Studio (loaded)");
         assert_eq!(WindowSource::Ollama.label(), "Ollama (running)");
         assert_eq!(WindowSource::Unknown.label(), "unknown");
+    }
+
+    #[test]
+    fn estimate_sorts_by_role() {
+        let msgs = vec![
+            Message::System {
+                content: "x".repeat(40),
+            },
+            Message::User {
+                content: "x".repeat(8),
+            },
+            Message::Assistant {
+                content: "x".repeat(4),
+                tool_calls: vec![],
+            },
+            Message::Tool {
+                tool_call_id: "1".into(),
+                content: "x".repeat(400),
+            },
+        ];
+        let b = estimate(&msgs, &json!([]));
+        assert_eq!(
+            b,
+            Breakdown {
+                system: 10,
+                tools: 1,
+                user: 2,
+                assistant: 1,
+                tool_results: 100
+            }
+        );
+    }
+
+    #[test]
+    fn scaled_parts_sum_to_total() {
+        let b = Breakdown {
+            system: 10,
+            tools: 1,
+            user: 2,
+            assistant: 1,
+            tool_results: 100,
+        };
+        let s = b.scaled_to(1000);
+        assert_eq!(s.total(), 1000);
+        assert!(s.tool_results > s.system);
+        assert_eq!(Breakdown::default().scaled_to(500), Breakdown::default());
+    }
+
+    #[test]
+    fn gauge_levels() {
+        assert_eq!(
+            gauge(76_000, false, Some(131_072)),
+            ("ctx ██████░░░░ 58% 76.0k/131.1k".into(), Level::Normal)
+        );
+        assert_eq!(gauge(92_000, false, Some(131_072)).1, Level::Warn);
+        assert_eq!(gauge(118_000, false, Some(131_072)).1, Level::Critical);
+    }
+
+    #[test]
+    fn gauge_estimated_and_unknown() {
+        assert_eq!(
+            gauge(1_200, true, None),
+            ("ctx ~1.2k/?".into(), Level::Normal)
+        );
+        assert!(gauge(1_200, true, Some(4096)).0.contains("~1.2k/4.1k"));
+    }
+
+    #[test]
+    fn gauge_over_full() {
+        let (text, level) = gauge(4_260, false, Some(4096));
+        assert!(text.contains("██████████ 104%"));
+        assert_eq!(level, Level::Critical);
     }
 }

@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Cmd, UiEvent};
 use crate::config::{Config, Profile};
+use crate::context::format_count;
 use crate::state::Store;
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -417,14 +418,6 @@ fn clean(line: &str) -> String {
         .chars()
         .filter(|c| !c.is_control())
         .collect()
-}
-
-fn format_count(n: u64) -> String {
-    match n {
-        0..1_000 => n.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1_000.0),
-        _ => format!("{:.2}M", n as f64 / 1_000_000.0),
-    }
 }
 
 pub async fn run(
