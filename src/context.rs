@@ -1,0 +1,364 @@
+//! Context-window discovery: profile setting, then a server probe, else unknown.
+//!
+//! A model's trained maximum (LM Studio `max_context_length`, Ollama
+//! `model_info.*.context_length`) is never the window: only what the server
+//! actually runs with counts. A failed probe is never an error, just no number.
+
+// Task 3 wires `WindowFinder` into the app.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::Mutex;
+use url::Url;
+
+use crate::config::Profile;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSource {
+    Profile,
+    OpenRouter,
+    LmStudio,
+    Ollama,
+    Unknown,
+}
+
+impl WindowSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Profile => "profile setting",
+            Self::OpenRouter => "OpenRouter",
+            Self::LmStudio => "LM Studio (loaded)",
+            Self::Ollama => "Ollama (running)",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Window {
+    pub tokens: Option<u64>,
+    pub source: WindowSource,
+}
+
+/// Scheme, host and port of a base URL, without the path.
+pub fn origin(base_url: &str) -> Option<String> {
+    let url = Url::parse(base_url).ok()?;
+    url.host_str()?;
+    Some(url.origin().ascii_serialization())
+}
+
+pub fn parse_openrouter(body: &Value, model: &str) -> Option<u64> {
+    openrouter_windows(body).remove(model)
+}
+
+fn openrouter_windows(body: &Value) -> HashMap<String, u64> {
+    body["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some((m["id"].as_str()?.to_owned(), m["context_length"].as_u64()?)))
+        .collect()
+}
+
+/// The context the model is loaded with, never `max_context_length`.
+pub fn parse_lmstudio(body: &Value) -> Option<u64> {
+    body["loaded_context_length"].as_u64()
+}
+
+pub fn parse_ollama_ps(body: &Value, model: &str) -> Option<u64> {
+    body["models"].as_array()?.iter().find(|m| {
+        ["name", "model"]
+            .iter()
+            .filter_map(|k| m[*k].as_str())
+            .any(|n| same_model(n, model))
+    })?["context_length"]
+        .as_u64()
+}
+
+/// Ollama treats a bare name as `name:latest`.
+fn same_model(a: &str, b: &str) -> bool {
+    let full = |s: &str| {
+        if s.contains(':') {
+            s.to_owned()
+        } else {
+            format!("{s}:latest")
+        }
+    };
+    full(a) == full(b)
+}
+
+#[derive(Clone)]
+pub struct WindowFinder {
+    client: reqwest::Client,
+    /// OpenRouter model list per base URL: model id to context length.
+    openrouter: Arc<Mutex<HashMap<String, HashMap<String, u64>>>>,
+}
+
+impl WindowFinder {
+    pub fn new() -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap_or_default(),
+            openrouter: Arc::default(),
+        }
+    }
+
+    pub async fn find(&self, profile: &Profile) -> Window {
+        let found = |tokens, source| Window {
+            tokens: Some(tokens),
+            source,
+        };
+        if let Some(tokens) = profile.context_window {
+            return found(tokens, WindowSource::Profile);
+        }
+        let unknown = Window {
+            tokens: None,
+            source: WindowSource::Unknown,
+        };
+        let Ok(url) = Url::parse(&profile.base_url) else {
+            return unknown;
+        };
+        if url.host_str() == Some("openrouter.ai") {
+            return match self.openrouter_window(profile).await {
+                Some(t) => found(t, WindowSource::OpenRouter),
+                None => unknown,
+            };
+        }
+        let Some(origin) = origin(&profile.base_url) else {
+            return unknown;
+        };
+        if let Some(t) = self.lmstudio_window(&origin, &profile.model).await {
+            return found(t, WindowSource::LmStudio);
+        }
+        if let Some(t) = self.ollama_window(&origin, &profile.model).await {
+            return found(t, WindowSource::Ollama);
+        }
+        unknown
+    }
+
+    async fn get_json(&self, url: Url) -> Option<Value> {
+        let resp = self.client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json().await.ok()
+    }
+
+    async fn openrouter_window(&self, profile: &Profile) -> Option<u64> {
+        let mut cache = self.openrouter.lock().await;
+        if let Some(models) = cache.get(&profile.base_url) {
+            return models.get(&profile.model).copied();
+        }
+        let url = Url::parse(&format!(
+            "{}/models",
+            profile.base_url.trim_end_matches('/')
+        ))
+        .ok()?;
+        let models = openrouter_windows(&self.get_json(url).await?);
+        let window = models.get(&profile.model).copied();
+        cache.insert(profile.base_url.clone(), models);
+        window
+    }
+
+    async fn lmstudio_window(&self, origin: &str, model: &str) -> Option<u64> {
+        let mut url = Url::parse(origin).ok()?;
+        // `push` percent-encodes, so a model id like `a/b` stays one segment.
+        url.path_segments_mut()
+            .ok()?
+            .extend(["api", "v0", "models", model]);
+        parse_lmstudio(&self.get_json(url).await?)
+    }
+
+    async fn ollama_window(&self, origin: &str, model: &str) -> Option<u64> {
+        let url = Url::parse(&format!("{origin}/api/ps")).ok()?;
+        parse_ollama_ps(&self.get_json(url).await?, model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Profile;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn profile(base: &str, model: &str, window: Option<u64>) -> Profile {
+        Profile {
+            name: "t".into(),
+            base_url: base.into(),
+            model: model.into(),
+            api_key_cmd: None,
+            api_key_env: None,
+            api_key_keychain: None,
+            context_window: window,
+        }
+    }
+
+    /// Answers each GET by path (query ignored) with 200 + JSON, 404 otherwise.
+    async fn serve(routes: &[(&str, &str)]) -> String {
+        let routes: Vec<(String, String)> = routes
+            .iter()
+            .map(|(p, b)| (p.to_string(), b.to_string()))
+            .collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let routes = routes.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req.split_whitespace().nth(1).unwrap_or("");
+                    let path = target.split('?').next().unwrap_or("");
+                    let resp = match routes.iter().find(|(p, _)| p == path) {
+                        Some((_, body)) => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        ),
+                        None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn origin_strips_path() {
+        assert_eq!(
+            origin("http://localhost:11434/v1").as_deref(),
+            Some("http://localhost:11434")
+        );
+        assert_eq!(
+            origin("https://openrouter.ai/api/v1").as_deref(),
+            Some("https://openrouter.ai")
+        );
+        assert_eq!(origin("not a url"), None);
+    }
+
+    #[test]
+    fn openrouter_finds_model() {
+        let body = json!({"data":[{"id":"a/b","context_length":131072},{"id":"c/d","context_length":8192}]});
+        assert_eq!(parse_openrouter(&body, "a/b"), Some(131072));
+        assert_eq!(parse_openrouter(&body, "x/y"), None);
+    }
+
+    #[test]
+    fn lmstudio_uses_loaded_not_max() {
+        assert_eq!(
+            parse_lmstudio(
+                &json!({"state":"loaded","loaded_context_length":8192,"max_context_length":131072})
+            ),
+            Some(8192)
+        );
+        assert_eq!(
+            parse_lmstudio(&json!({"state":"not-loaded","max_context_length":131072})),
+            None
+        );
+    }
+
+    #[test]
+    fn ollama_reads_running_context() {
+        let body = json!({"models":[{"name":"qwen3:4b","model":"qwen3:4b","context_length":4096}]});
+        assert_eq!(parse_ollama_ps(&body, "qwen3:4b"), Some(4096));
+        assert_eq!(parse_ollama_ps(&body, "gemma4:e2b"), None);
+        assert_eq!(
+            parse_ollama_ps(&json!({"models":[{"name":"qwen3:4b"}]}), "qwen3:4b"),
+            None
+        );
+    }
+
+    #[test]
+    fn ollama_matches_implicit_latest_tag() {
+        let body = json!({"models":[{"name":"qwen3:latest","context_length":4096}]});
+        assert_eq!(parse_ollama_ps(&body, "qwen3"), Some(4096));
+    }
+
+    #[tokio::test]
+    async fn profile_setting_wins_without_probing() {
+        let p = profile("http://127.0.0.1:9/v1", "m", Some(32768));
+        assert_eq!(
+            WindowFinder::new().find(&p).await,
+            Window {
+                tokens: Some(32768),
+                source: WindowSource::Profile
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn unreachable_server_is_unknown() {
+        let p = profile("http://127.0.0.1:9/v1", "m", None);
+        assert_eq!(
+            WindowFinder::new().find(&p).await.source,
+            WindowSource::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn probes_lmstudio_then_ollama() {
+        let base = serve(&[(
+            "/api/ps",
+            r#"{"models":[{"name":"m","context_length":4096}]}"#,
+        )])
+        .await;
+        let w = WindowFinder::new()
+            .find(&profile(&format!("{base}/v1"), "m", None))
+            .await;
+        assert_eq!(
+            w,
+            Window {
+                tokens: Some(4096),
+                source: WindowSource::Ollama
+            }
+        );
+        let base = serve(&[("/api/v0/models/m", r#"{"loaded_context_length":8192}"#)]).await;
+        let w = WindowFinder::new()
+            .find(&profile(&format!("{base}/v1"), "m", None))
+            .await;
+        assert_eq!(
+            w,
+            Window {
+                tokens: Some(8192),
+                source: WindowSource::LmStudio
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn lmstudio_model_id_with_slash_is_encoded() {
+        let base = serve(&[("/api/v0/models/a%2Fb", r#"{"loaded_context_length":2048}"#)]).await;
+        let w = WindowFinder::new()
+            .find(&profile(&format!("{base}/v1"), "a/b", None))
+            .await;
+        assert_eq!(
+            w,
+            Window {
+                tokens: Some(2048),
+                source: WindowSource::LmStudio
+            }
+        );
+    }
+
+    #[test]
+    fn labels_match_the_spec() {
+        assert_eq!(WindowSource::Profile.label(), "profile setting");
+        assert_eq!(WindowSource::OpenRouter.label(), "OpenRouter");
+        assert_eq!(WindowSource::LmStudio.label(), "LM Studio (loaded)");
+        assert_eq!(WindowSource::Ollama.label(), "Ollama (running)");
+        assert_eq!(WindowSource::Unknown.label(), "unknown");
+    }
+}

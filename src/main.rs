@@ -1,6 +1,7 @@
 mod agent;
 mod app;
 mod config;
+mod context;
 mod keychain;
 mod llm;
 mod oauth;
