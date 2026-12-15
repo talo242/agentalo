@@ -113,7 +113,7 @@ impl WindowFinder {
             tokens: Some(tokens),
             source,
         };
-        if let Some(tokens) = profile.context_window {
+        if let Some(tokens) = profile.context_window.filter(|t| *t > 0) {
             return found(tokens, WindowSource::Profile);
         }
         let unknown = Window {
@@ -447,6 +447,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zero_context_window_counts_as_unset() {
+        let p = profile("http://127.0.0.1:9/v1", "m", Some(0));
+        assert_eq!(WindowFinder::new().find(&p).await.tokens, None);
+    }
+
+    #[tokio::test]
     async fn unreachable_server_is_unknown() {
         let p = profile("http://127.0.0.1:9/v1", "m", None);
         assert_eq!(
@@ -538,6 +544,30 @@ mod tests {
                 tool_results: 100
             }
         );
+    }
+
+    #[test]
+    fn estimate_counts_tool_calls() {
+        let call = crate::llm::ToolCall {
+            id: "1".into(),
+            kind: "function",
+            function: crate::llm::FunctionCall {
+                name: "bash".into(),
+                arguments: "{\"command\":\"ls\"}".into(),
+            },
+        };
+        let with = |tool_calls| {
+            estimate(
+                &[Message::Assistant {
+                    content: String::new(),
+                    tool_calls,
+                }],
+                &json!([]),
+            )
+            .assistant
+        };
+        assert_eq!(with(vec![]), 0);
+        assert!(with(vec![call]) > 0);
     }
 
     #[test]

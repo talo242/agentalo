@@ -269,9 +269,14 @@ impl App {
                     self.cost = Some(self.cost.unwrap_or(0.0) + cost);
                 }
             }
-            UiEvent::ContextWindow { model, window } => {
-                if model == self.model {
+            UiEvent::ContextWindow {
+                profile,
+                model,
+                window,
+            } => {
+                if profile == self.profile && model == self.model {
                     self.window = Some(window);
+                    self.warn_if_nearly_full();
                 }
             }
             UiEvent::ContextUsed { tokens, estimated } => {
@@ -290,6 +295,7 @@ impl App {
                 self.info(format!("now using profile {name} · model {model}"));
                 self.profile = name;
                 self.model = model;
+                self.window = None;
             }
             UiEvent::Info(text) => self.info(text),
             UiEvent::Error(text) => self.error(text),
@@ -623,11 +629,19 @@ mod tests {
     fn stale_window_is_ignored() {
         let (mut app, _rx) = app();
         app.on_agent_event(UiEvent::ContextWindow {
+            profile: "t".into(),
             model: "a".into(),
             window: window(Some(8192), WindowSource::OpenRouter),
         });
         assert!(app.window.is_none());
         app.on_agent_event(UiEvent::ContextWindow {
+            profile: "other".into(),
+            model: "b".into(),
+            window: window(Some(8192), WindowSource::OpenRouter),
+        });
+        assert!(app.window.is_none());
+        app.on_agent_event(UiEvent::ContextWindow {
+            profile: "t".into(),
             model: "b".into(),
             window: window(Some(8192), WindowSource::OpenRouter),
         });
@@ -638,6 +652,7 @@ mod tests {
     fn notice_once_at_80_percent() {
         let (mut app, _rx) = app();
         app.on_agent_event(UiEvent::ContextWindow {
+            profile: "t".into(),
             model: "b".into(),
             window: window(Some(1000), WindowSource::Profile),
         });
@@ -651,9 +666,23 @@ mod tests {
     }
 
     #[test]
+    fn notice_when_the_window_arrives_late() {
+        let (mut app, _rx) = app();
+        app.on_agent_event(used(850));
+        assert_eq!(notices(&app), 0);
+        app.on_agent_event(UiEvent::ContextWindow {
+            profile: "t".into(),
+            model: "b".into(),
+            window: window(Some(1000), WindowSource::Profile),
+        });
+        assert_eq!(notices(&app), 1);
+    }
+
+    #[test]
     fn clear_resets_used_and_notice() {
         let (mut app, _rx) = app();
         app.on_agent_event(UiEvent::ContextWindow {
+            profile: "t".into(),
             model: "b".into(),
             window: window(Some(1000), WindowSource::Profile),
         });
@@ -668,6 +697,7 @@ mod tests {
     fn report_lists_parts_and_source() {
         let (mut app, _rx) = app();
         app.on_agent_event(UiEvent::ContextWindow {
+            profile: "t".into(),
             model: "b".into(),
             window: window(Some(131_072), WindowSource::OpenRouter),
         });

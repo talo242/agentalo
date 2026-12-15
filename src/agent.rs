@@ -68,6 +68,36 @@ fn needs_probe(known: &Option<ProbeKey>, profile: &Profile) -> bool {
     known.as_ref() != Some(&probe_key(profile))
 }
 
+/// Tokens the conversation takes, and whether that is only an estimate.
+///
+/// The provider's prompt count plus an estimate of what was appended since that
+/// request, but never less than an estimate of the whole history: servers like
+/// Ollama silently truncate an overflowing prompt and report the smaller count.
+/// Completion tokens are left out, since reasoning is not sent back.
+fn used_tokens(
+    reported: Option<(u64, usize)>,
+    messages: &[Message],
+    tool_defs: &Value,
+) -> (u64, bool) {
+    let whole = estimate(messages, tool_defs).total();
+    let Some((prompt, sent)) = reported else {
+        return (whole, true);
+    };
+    let appended = estimate(&messages[sent.min(messages.len())..], tool_defs);
+    // The estimate counts the tool definitions too, which the prompt already has.
+    let from_report = prompt + appended.total() - appended.tools;
+    if from_report >= whole {
+        (from_report, false)
+    } else {
+        (whole, true)
+    }
+}
+
+/// The window key to remember after a lookup: only a window that was found.
+fn known_after(profile: &Profile, window: &Window) -> Option<ProbeKey> {
+    window.tokens.is_some().then(|| probe_key(profile))
+}
+
 /// From the UI to the agent.
 pub enum Cmd {
     User {
@@ -101,8 +131,9 @@ pub enum UiEvent {
         reply: oneshot::Sender<bool>,
     },
     Usage(Usage),
-    /// The window found for `model`; stale ones are ignored by the UI.
+    /// The window found for `model` under `profile`; stale ones are ignored by the UI.
     ContextWindow {
+        profile: String,
         model: String,
         window: Window,
     },
@@ -133,8 +164,9 @@ pub struct Agent {
     telemetry: Telemetry,
     store: Store,
     finder: WindowFinder,
-    /// Prompt plus completion tokens of the last step, `None` once the history changed.
-    reported: Option<u64>,
+    /// The last step's `prompt_tokens` and how many messages that request carried;
+    /// `None` when that step reported no usage or after `/clear`.
+    reported: Option<(u64, usize)>,
     /// The (base URL, model) a probe found a window for. A probe records the key it
     /// started with, so a late one never vouches for a model switched to since.
     window_known: Arc<Mutex<Option<ProbeKey>>>,
@@ -161,15 +193,8 @@ impl Agent {
         }
     }
 
-    /// The provider's count when there is one, else an estimate from text size.
     fn used(&self) -> (u64, bool) {
-        match self.reported {
-            Some(tokens) => (tokens, false),
-            None => (
-                estimate(&self.messages, &tools::definitions()).total(),
-                true,
-            ),
-        }
+        used_tokens(self.reported, &self.messages, &tools::definitions())
     }
 
     fn send_used(&self) {
@@ -190,6 +215,7 @@ impl Agent {
                 *known.lock().unwrap() = Some(key);
             }
             let _ = events.send(UiEvent::ContextWindow {
+                profile: profile.name,
                 model: profile.model,
                 window,
             });
@@ -237,9 +263,13 @@ impl Agent {
                             self.remember_model();
                             self.reprobe_window();
                         }
-                        Ok(Err(e)) => self.send(UiEvent::Error(format!("{e:#}"))),
+                        Ok(Err(e)) => {
+                            self.send(UiEvent::Error(format!("{e:#}")));
+                            self.reprobe_window();
+                        }
                         Err(e) => {
-                            self.send(UiEvent::Error(format!("switching profile failed: {e}")))
+                            self.send(UiEvent::Error(format!("switching profile failed: {e}")));
+                            self.reprobe_window();
                         }
                     }
                 }
@@ -265,10 +295,9 @@ impl Agent {
                 }
                 Cmd::Context => {
                     let window = self.finder.find(&self.client.profile).await;
-                    if window.tokens.is_some() {
-                        *self.window_known.lock().unwrap() = Some(probe_key(&self.client.profile));
-                    }
+                    *self.window_known.lock().unwrap() = known_after(&self.client.profile, &window);
                     self.send(UiEvent::ContextWindow {
+                        profile: self.client.profile.name.clone(),
                         model: self.client.profile.model.clone(),
                         window,
                     });
@@ -299,6 +328,7 @@ impl Agent {
         let tool_defs = tools::definitions();
 
         for step in 1..=MAX_STEPS {
+            let sent = self.messages.len();
             let generation = trace.generation(step, &self.client.profile.model, || {
                 self.client.request_body(&self.messages, &tool_defs)
             });
@@ -317,11 +347,8 @@ impl Agent {
                 }
             };
             generation.finish(&turn);
-            // A count from the provider is exact; without one, the old count is stale.
-            self.reported = turn
-                .usage
-                .as_ref()
-                .map(|u| u.prompt_tokens + u.completion_tokens);
+            // Without a count from the provider, the old one is stale.
+            self.reported = turn.usage.as_ref().map(|u| (u.prompt_tokens, sent));
             if let Some(usage) = turn.usage {
                 self.send(UiEvent::Usage(usage));
             }
@@ -508,6 +535,7 @@ fn system_prompt() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn maps_turn_results_to_outcomes() {
@@ -589,15 +617,62 @@ mod tests {
         )
     }
 
+    fn msg(role: &str, chars: usize) -> Message {
+        let content = "x".repeat(chars);
+        match role {
+            "user" => Message::User { content },
+            _ => Message::Assistant {
+                content,
+                tool_calls: vec![],
+            },
+        }
+    }
+
     #[test]
     fn used_falls_back_to_estimate_without_usage() {
         let mut a = agent();
-        a.messages.push(Message::User {
-            content: "hello there".into(),
-        });
+        a.messages.push(msg("user", 11));
         let expected = estimate(&a.messages, &tools::definitions()).total();
         assert_eq!(a.used(), (expected, true));
-        a.reported = Some(500);
-        assert_eq!(a.used(), (500, false));
+    }
+
+    #[test]
+    fn used_ignores_reasoning_tokens() {
+        // 364 prompt tokens reported; the 2,020 completion tokens are not kept.
+        let defs = json!([]);
+        let mut messages = vec![Message::System {
+            content: "x".repeat(40),
+        }];
+        messages.push(msg("user", 40));
+        let sent = messages.len();
+        messages.push(msg("assistant", 10));
+        // The whole-history estimate is far below the report here.
+        let (used, estimated) = used_tokens(Some((364, sent)), &messages, &defs);
+        assert_eq!((used, estimated), (364 + 3, false));
+    }
+
+    #[test]
+    fn used_is_the_estimate_when_the_server_truncated() {
+        let defs = json!([]);
+        let messages = vec![msg("user", 26_800), msg("assistant", 4)];
+        let whole = estimate(&messages, &defs).total();
+        assert!(whole > 6_000);
+        let (used, estimated) = used_tokens(Some((2050, 1)), &messages, &defs);
+        assert_eq!((used, estimated), (whole, true));
+    }
+
+    #[test]
+    fn known_window_key_is_cleared_when_nothing_is_found() {
+        let p = profile_for("m");
+        let found = Window {
+            tokens: Some(4096),
+            source: crate::context::WindowSource::Ollama,
+        };
+        let none = Window {
+            tokens: None,
+            source: crate::context::WindowSource::Unknown,
+        };
+        assert!(!needs_probe(&known_after(&p, &found), &p));
+        assert!(needs_probe(&known_after(&p, &none), &p));
     }
 }
