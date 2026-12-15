@@ -23,12 +23,20 @@ room when there isn't. A missing number is better than a wrong one.
 
 ### How much is used
 
-- Used = the last model call's `prompt_tokens` + `completion_tokens`, as the
-  provider reports them. That is the history the next call will send (plus
-  whatever you type next).
-- Before the first call of a conversation (startup, after `/clear`) there is
-  no reported count, so used is estimated (see the breakdown) and shown with
-  a `~`.
+- Used = the larger of two numbers: the last model call's `prompt_tokens`
+  plus an estimate of what was added to the history since that request (its
+  assistant message and any tool results), and an estimate of the whole
+  history and the tool definitions. When the estimate wins, or no call has
+  reported usage yet (startup, after `/clear`), the count is shown with a `~`.
+- `completion_tokens` is not part of it. It includes reasoning tokens, and
+  reasoning is not sent back: a reply of a few words after 2,000 reasoning
+  tokens would show the window as filling up when the history is tiny.
+- The reported prompt count alone can't be trusted either. Servers like
+  Ollama silently truncate a prompt that overflows the window and report the
+  smaller count (a ~6.7k-token prompt to a 4096 window came back as 2050), so
+  the gauge would say there is room while the model sees half the history.
+  The estimate of the full history is a floor under the reported count, and
+  the gauge can read over 100%.
 - The `in`/`out` session totals and the cost stay, but they move to
   `/context`. The cost stays in the status line too.
 
@@ -36,9 +44,12 @@ room when there isn't. A missing number is better than a wrong one.
 
 The agent works out the window when it starts, and again on `/profile`,
 `/model` and `/context`, and after each turn while the window is still
-unknown (a local model is usually loaded by its first message). It takes the first of these that gives a number:
+unknown (a local model is usually loaded by its first message). A failed
+`/profile` probes the unchanged profile again. It takes the first of these
+that gives a number:
 
-1. `context_window = <tokens>` in the profile (new optional config field).
+1. `context_window = <tokens>` in the profile (new optional config field;
+   0 counts as unset).
 2. A probe of the server, chosen by the base URL:
    - **OpenRouter** (host `openrouter.ai`): `GET {base_url}/models`, the
      entry whose `id` is the model, its `context_length`. The list is cached
@@ -58,8 +69,10 @@ A model's trained maximum (LM Studio's `max_context_length`, Ollama's
 usually load models with a much smaller context (Ollama's default is 4096),
 so the maximum would overstate the room left.
 
-Each probe request has a 3 second timeout and runs in the background on the
-agent task; a probe that fails or times out means "no number from that
+Each probe request has a 3 second timeout. The probes at startup, on
+`/profile` and `/model`, and after a turn run in the background on the agent
+task; `/context` waits for its own probe (up to those timeouts) so the report
+shows the window it just found. A probe that fails or times out means "no number from that
 server" and is never shown as an error. Results are cached per
 `(base_url, model)`, except that local servers are probed again on
 `/context`, since the loaded size changes when a model is reloaded.
@@ -103,18 +116,22 @@ context_window in the profile`.
 Providers only report a total, so the breakdown is an estimate. Each part is
 sized by characters (JSON as it would be sent, for tool definitions and tool
 call arguments) divided by 4, then all parts are scaled so they add up to the
-reported total. Before any reported total exists the unscaled estimate is
-shown. Assistant tool-call arguments count as `assistant`.
+counted total, but only when that total comes from the provider's report. When
+the total is an estimate, the unscaled estimate is shown. Assistant tool-call arguments count as `assistant`.
 
 ### Where the code goes
 
 - `src/context.rs` (new): window probes and their response parsing, the
   breakdown estimate, and the gauge's text and color.
 - `config.rs`: the `context_window` field.
-- `agent.rs`: runs the probes, keeps the last reported usage, builds the
-  report. New `Cmd::Context` and `UiEvent::ContextWindow { tokens, source }`
-  and `UiEvent::ContextReport(..)`. `/clear` resets the usage.
-- `app.rs`: the gauge, the 80% notice, `/context`, `/help` text.
+- `agent.rs`: runs the probes, keeps the last reported prompt count and how
+  many messages that request carried, builds the report. New `Cmd::Context`,
+  `UiEvent::ContextWindow { profile, model, window }` (the app ignores it
+  unless profile and model are both current), `UiEvent::ContextUsed { tokens,
+  estimated }` and `UiEvent::ContextReport { breakdown, used, estimated }`.
+  `/clear` resets the usage.
+- `app.rs`: the gauge, the 80% notice (also checked when a window arrives
+  after the usage), `/context`, `/help` text.
 
 ## Alternatives considered
 
