@@ -3,10 +3,7 @@
 //! tools it asks for, send the results back, and repeat until it stops calling tools.
 
 use std::collections::HashSet;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -57,6 +54,18 @@ fn tracing_notice(telemetry: &Telemetry) -> Option<UiEvent> {
             .host()
             .map(|host| UiEvent::Info(format!("tracing to {host}")))
     }
+}
+
+/// What a window belongs to: base URL and model.
+type ProbeKey = (String, String);
+
+fn probe_key(profile: &Profile) -> ProbeKey {
+    (profile.base_url.clone(), profile.model.clone())
+}
+
+/// Probe again after a turn unless the window is known for this very profile and model.
+fn needs_probe(known: &Option<ProbeKey>, profile: &Profile) -> bool {
+    known.as_ref() != Some(&probe_key(profile))
 }
 
 /// From the UI to the agent.
@@ -126,8 +135,9 @@ pub struct Agent {
     finder: WindowFinder,
     /// Prompt plus completion tokens of the last step, `None` once the history changed.
     reported: Option<u64>,
-    /// Set by a probe that found a window, so a failed one is retried after the next turn.
-    window_known: Arc<AtomicBool>,
+    /// The (base URL, model) a probe found a window for. A probe records the key it
+    /// started with, so a late one never vouches for a model switched to since.
+    window_known: Arc<Mutex<Option<ProbeKey>>>,
 }
 
 impl Agent {
@@ -147,7 +157,7 @@ impl Agent {
             store,
             finder: WindowFinder::new(),
             reported: None,
-            window_known: Arc::new(AtomicBool::new(false)),
+            window_known: Arc::default(),
         }
     }
 
@@ -173,10 +183,11 @@ impl Agent {
         let profile = self.client.profile.clone();
         let events = self.events.clone();
         let known = self.window_known.clone();
+        let key = probe_key(&profile);
         tokio::spawn(async move {
             let window = finder.find(&profile).await;
             if window.tokens.is_some() {
-                known.store(true, Ordering::Relaxed);
+                *known.lock().unwrap() = Some(key);
             }
             let _ = events.send(UiEvent::ContextWindow {
                 model: profile.model,
@@ -187,7 +198,7 @@ impl Agent {
 
     /// The window is about to change: forget the old one and look again.
     fn reprobe_window(&self) {
-        self.window_known.store(false, Ordering::Relaxed);
+        *self.window_known.lock().unwrap() = None;
         self.spawn_window_probe();
     }
 
@@ -212,7 +223,7 @@ impl Agent {
                         Err(e) => self.send(UiEvent::Error(format!("{e:#}"))),
                     }
                     self.send(UiEvent::TurnDone);
-                    if !self.window_known.load(Ordering::Relaxed) {
+                    if needs_probe(&self.window_known.lock().unwrap(), &self.client.profile) {
                         self.spawn_window_probe();
                     }
                 }
@@ -255,7 +266,7 @@ impl Agent {
                 Cmd::Context => {
                     let window = self.finder.find(&self.client.profile).await;
                     if window.tokens.is_some() {
-                        self.window_known.store(true, Ordering::Relaxed);
+                        *self.window_known.lock().unwrap() = Some(probe_key(&self.client.profile));
                     }
                     self.send(UiEvent::ContextWindow {
                         model: self.client.profile.model.clone(),
@@ -534,6 +545,29 @@ mod tests {
             tracing_notice(&with_host("ftp://h")),
             Some(UiEvent::Error(m)) if m.starts_with("tracing: LANGFUSE_BASE_URL must start with")
         ));
+    }
+
+    fn profile_for(model: &str) -> Profile {
+        Profile {
+            name: "t".into(),
+            base_url: "http://localhost:1/v1".into(),
+            model: model.into(),
+            api_key_cmd: None,
+            api_key_env: None,
+            api_key_keychain: None,
+            context_window: None,
+        }
+    }
+
+    #[test]
+    fn stale_probe_does_not_stop_the_retry_for_the_new_model() {
+        let (a, b) = (profile_for("a"), profile_for("b"));
+        assert!(needs_probe(&None, &a));
+        // /model b, then a's probe (started earlier) finishes and records its own key.
+        let known = Some(probe_key(&a));
+        assert!(needs_probe(&known, &b));
+        assert!(!needs_probe(&known, &a));
+        assert!(!needs_probe(&Some(probe_key(&b)), &b));
     }
 
     fn agent() -> Agent {
