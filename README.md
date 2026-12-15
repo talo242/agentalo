@@ -31,6 +31,7 @@ https://openrouter.ai/keys.
 | `/model <name>` | switch model (remembered for the profile) |
 | `/profile [name]` | switch profile, or list them |
 | `/login` | sign in to OpenRouter (saves the key to the Keychain) |
+| `/context` | show how full the context window is, and what fills it |
 | `/clear` | new conversation |
 
 ## Config
@@ -46,6 +47,7 @@ default_profile = "lmstudio"
 base_url = "http://localhost:1234/v1"
 model = "qwen3-4b"
 api_key_env = "LMSTUDIO_API_KEY"
+context_window = 32768 # optional
 ```
 
 The built-in `openrouter` profile reads its key from the Keychain and falls
@@ -57,6 +59,21 @@ Each profile starts with the last model you used in it (`/model` or
 `--model`), not its configured `model`. agentalo keeps these in
 `~/.local/state/agentalo/state.toml` (or under `$XDG_STATE_HOME`). Delete
 the file to go back to the configured models.
+
+### Context window
+
+The status line shows how much of the model's context window the
+conversation uses, and `/context` breaks it down. agentalo takes the window
+from the first of these that gives a number:
+
+1. `context_window` in the profile, in tokens.
+2. OpenRouter's model list, for the OpenRouter profile.
+3. For other servers, the context LM Studio has loaded or Ollama is running.
+
+A model's maximum is never used, because local servers usually load a model
+with less. An unloaded local model shows `?` until it loads, which is usually
+after your first message. Set `context_window` to skip the lookup. See
+[ADR 3](docs/adr/0003-context-usage-and-window-discovery.md).
 
 ### API keys
 

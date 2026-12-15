@@ -13,6 +13,7 @@ page explains how those pieces fit together, using the code as it is today.
 | `src/tools.rs` | Tool schemas and tool execution (`read_file`, `bash`) |
 | `src/config.rs` | Profiles (base URL, model, where the API key comes from) |
 | `src/oauth.rs`, `src/keychain.rs` | OpenRouter sign-in and key storage ([ADR 1](adr/0001-openrouter-sign-in-with-keychain.md)) |
+| `src/context.rs` | Context window lookup, the usage breakdown and the status-line gauge ([ADR 3](adr/0003-context-usage-and-window-discovery.md)) |
 | `src/state.rs` | The last model used in each profile, kept between sessions |
 | `src/telemetry.rs` | Optional tracing to Langfuse over OpenTelemetry ([ADR 2](adr/0002-langfuse-tracing-over-otel.md)) |
 
@@ -35,8 +36,8 @@ flowchart LR
         Agent -.->|last model| Store[state.rs]
     end
 
-    App -- "Cmd: User, SetModel, SetProfile, Login, Clear" --> Agent
-    Agent -- "UiEvent: deltas, ToolCall, ToolResult, Approval, Usage, TurnDone" --> App
+    App -- "Cmd: User, SetModel, SetProfile, Login, Clear, Context" --> Agent
+    Agent -- "UiEvent: deltas, ToolCall, ToolResult, Approval, Usage, ContextWindow, ContextUsed, ContextReport, TurnDone" --> App
     LLM -- "AssistantDelta / ReasoningDelta" --> App
     Tools -- "Approval { oneshot reply }" --> App
     LLM <-->|HTTPS + SSE| Provider[(OpenRouter / ...)]
@@ -191,7 +192,9 @@ Consequences:
   that cache prompts help with this, but the harness still sends everything.
 - **The context window is a hard limit.** Once the history is larger than the
   model's context, the request fails or the server silently cuts off the
-  start. Nothing in agentalo manages this yet. Tool output is capped at
+  start. Nothing in agentalo manages this: the status-line gauge and
+  `/context` show how full the window is, and you decide when to `/clear`
+  ([ADR 3](adr/0003-context-usage-and-window-discovery.md)). Tool output is capped at
   30,000 bytes per result, but the total isn't capped.
 - **Editing history changes what the model "remembers".** `/clear` is
   `messages.truncate(1)`: it keeps the system prompt and drops everything
