@@ -4,9 +4,6 @@
 //! `model_info.*.context_length`) is never the window: only what the server
 //! actually runs with counts. A failed probe is never an error, just no number.
 
-// Task 3 wires `WindowFinder` into the app.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,6 +49,7 @@ pub fn origin(base_url: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
+#[cfg(test)]
 pub fn parse_openrouter(body: &Value, model: &str) -> Option<u64> {
     openrouter_windows(body).remove(model)
 }
@@ -273,7 +271,7 @@ pub enum Level {
 }
 
 /// Round-to-nearest `num / den` in integers.
-fn div_round(num: u128, den: u128) -> u128 {
+pub fn div_round(num: u128, den: u128) -> u128 {
     (num * 2 + den) / (den * 2)
 }
 
@@ -298,6 +296,19 @@ pub fn gauge(used: u64, estimated: bool, window: Option<u64>) -> (String, Level)
         format!("ctx {bar} {pct}% {count}/{}", format_count(w)),
         level,
     )
+}
+
+/// `131072` as `131,072`.
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub fn format_count(n: u64) -> String {
@@ -361,6 +372,15 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[test]
+    fn thousands_separates_groups() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1000), "1,000");
+        assert_eq!(thousands(131_072), "131,072");
+        assert_eq!(thousands(1_234_567), "1,234,567");
     }
 
     #[test]
