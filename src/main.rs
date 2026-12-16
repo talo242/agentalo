@@ -4,6 +4,7 @@ mod config;
 mod keychain;
 mod llm;
 mod oauth;
+mod router;
 mod state;
 mod telemetry;
 mod tools;
