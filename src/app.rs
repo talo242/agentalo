@@ -19,17 +19,20 @@ use tokio::sync::{
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Cmd, UiEvent};
-use crate::config::{Config, Profile};
+use crate::config::{Config, Profile, RouteMode, RouterConfig};
 use crate::state::Store;
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 /// How many lines of each tool result the transcript shows.
 const RESULT_PREVIEW_LINES: usize = 6;
 
+const NO_ROUTER: &str = "no [router] in the config (see README)";
+
 const HELP: &str = "\
 /model <name>     switch model in the current profile
 /profile <name>   switch profile (no name: list them)
 /login            sign in to OpenRouter (saves key to Keychain)
+/route [on|off]   show or switch per-turn routing
 /clear            start a new conversation
 /quit             exit
 Enter send · Esc cancel · PgUp/PgDn/↑/↓ scroll · End jump to bottom · Ctrl-U clear input · Ctrl-C cancel or quit";
@@ -59,6 +62,12 @@ pub struct App {
     prompt_tokens: u64,
     completion_tokens: u64,
     cost: Option<f64>,
+    /// Whether turns are being routed.
+    routing: bool,
+    /// A `/route on|off` is waiting for the agent's answer.
+    route_requested: bool,
+    /// Where the latest turn went: target and model.
+    last_route: Option<(String, String)>,
     /// Lines scrolled up from the bottom of the transcript.
     scroll: usize,
     spinner: usize,
@@ -86,6 +95,9 @@ impl App {
             prompt_tokens: 0,
             completion_tokens: 0,
             cost: None,
+            routing: false,
+            route_requested: false,
+            last_route: None,
             scroll: 0,
             spinner: 0,
             quit: false,
@@ -201,6 +213,21 @@ impl App {
                 let _ = self.commands.send(Cmd::Clear);
                 self.info("new conversation");
             }
+            "route" => match arg {
+                "" => match &self.config.router {
+                    Some(router) => {
+                        let text = route_summary(router, self.routing);
+                        self.info(text);
+                    }
+                    None => self.error(NO_ROUTER),
+                },
+                "on" | "off" if self.config.router.is_none() => self.error(NO_ROUTER),
+                "on" | "off" => {
+                    self.route_requested = true;
+                    let _ = self.commands.send(Cmd::SetRouting(arg == "on"));
+                }
+                _ => self.error("usage: /route [on|off]"),
+            },
             "model" if arg.is_empty() => self.info(format!("model: {}", self.model)),
             "model" => {
                 let _ = self.commands.send(Cmd::SetModel(arg.to_owned()));
@@ -257,8 +284,24 @@ impl App {
                 self.profile = name;
                 self.model = model;
             }
-            UiEvent::Routed { line, .. } => self.info(line),
-            UiEvent::RoutingChanged(_) => {}
+            UiEvent::Routed {
+                target,
+                model,
+                line,
+            } => {
+                self.last_route = Some((target, model));
+                self.info(line);
+            }
+            UiEvent::RoutingChanged(on) => {
+                self.routing = on;
+                if !on {
+                    self.last_route = None;
+                }
+                // Startup and pinning send their own text; only answer /route.
+                if std::mem::take(&mut self.route_requested) {
+                    self.info(if on { "routing on" } else { "routing off" });
+                }
+            }
             UiEvent::Info(text) => self.info(text),
             UiEvent::Error(text) => self.error(text),
             UiEvent::TurnDone => {
@@ -327,10 +370,14 @@ impl App {
             "ready".to_owned()
         };
         let cost = self.cost.map(|c| format!(" │ ${c:.4}")).unwrap_or_default();
+        let routing = self.routing.then(|| {
+            self.last_route
+                .as_ref()
+                .map(|(target, model)| (target.as_str(), model.as_str()))
+        });
         let status = format!(
-            " {} · {} │ {} in · {} out tokens{cost} │ {state}",
-            self.profile,
-            self.model,
+            " {} │ {} in · {} out tokens{cost} │ {state}",
+            status_label(&self.profile, &self.model, routing),
             format_count(self.prompt_tokens),
             format_count(self.completion_tokens),
         );
@@ -429,6 +476,40 @@ fn format_count(n: u64) -> String {
     }
 }
 
+/// The profile and model part of the status line.
+/// `routing` is `None` when routing is off, `Some(None)` before the first
+/// routed turn, and `Some(Some((target, model)))` after it.
+fn status_label(profile: &str, model: &str, routing: Option<Option<(&str, &str)>>) -> String {
+    match routing {
+        None => format!("{profile} · {model}"),
+        Some(None) => "auto".to_owned(),
+        Some(Some((target, model))) => format!("auto → {target} · {model}"),
+    }
+}
+
+/// What `/route` prints: the settings and the targets.
+fn route_summary(router: &RouterConfig, enabled: bool) -> String {
+    let state = if enabled { "on" } else { "off" };
+    let mut text = match router.mode {
+        RouteMode::YesNo => format!(
+            "routing {state} · yes_no · {} · threshold {}",
+            router.model, router.threshold
+        ),
+        RouteMode::Choice => format!("routing {state} · choice · {}", router.model),
+    };
+    let width = router.targets.keys().map(|n| n.len()).max().unwrap_or(0);
+    for (name, target) in &router.targets {
+        text.push_str(&format!(
+            "\n  {name:<width$}   {} · {}",
+            target.profile, target.model
+        ));
+        if *name == router.fallback {
+            text.push_str("   (fallback)");
+        }
+    }
+    text
+}
+
 pub async fn run(
     terminal: &mut DefaultTerminal,
     app: &mut App,
@@ -457,4 +538,53 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{RouteMode, RouteTarget, RouterConfig};
+    use std::collections::BTreeMap;
+
+    fn router(mode: RouteMode) -> RouterConfig {
+        let target = |profile: &str, model: &str| RouteTarget {
+            profile: profile.into(),
+            model: model.into(),
+            description: String::new(),
+        };
+        RouterConfig {
+            model: "typesafe/jev-1.14".into(),
+            profile: "openrouter".into(),
+            mode,
+            threshold: 0.5,
+            recent_messages: 6,
+            fallback: "cloud".into(),
+            targets: BTreeMap::from([
+                ("cloud".into(), target("openrouter", "qwen/qwen3-coder")),
+                ("local".into(), target("lmstudio", "qwen3-4b")),
+            ]),
+        }
+    }
+
+    #[test]
+    fn status_label_variants() {
+        assert_eq!(status_label("p", "m", None), "p · m");
+        assert_eq!(status_label("p", "m", Some(None)), "auto");
+        assert_eq!(
+            status_label("p", "m", Some(Some(("local", "qwen3-4b")))),
+            "auto → local · qwen3-4b"
+        );
+    }
+
+    #[test]
+    fn route_summary_format() {
+        assert_eq!(
+            route_summary(&router(RouteMode::YesNo), true),
+            "routing on · yes_no · typesafe/jev-1.14 · threshold 0.5\n  \
+             cloud   openrouter · qwen/qwen3-coder   (fallback)\n  \
+             local   lmstudio · qwen3-4b"
+        );
+        let off = route_summary(&router(RouteMode::Choice), false);
+        assert!(off.starts_with("routing off · choice · typesafe/jev-1.14\n"));
+    }
 }

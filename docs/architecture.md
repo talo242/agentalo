@@ -35,8 +35,8 @@ flowchart LR
         Agent -.->|last model| Store[state.rs]
     end
 
-    App -- "Cmd: User, SetModel, SetProfile, Login, Clear" --> Agent
-    Agent -- "UiEvent: deltas, ToolCall, ToolResult, Approval, Usage, TurnDone" --> App
+    App -- "Cmd: User, SetModel, SetProfile, SetRouting, Login, Clear" --> Agent
+    Agent -- "UiEvent: deltas, ToolCall, ToolResult, Approval, Usage, Routed, RoutingChanged, TurnDone" --> App
     LLM -- "AssistantDelta / ReasoningDelta" --> App
     Tools -- "Approval { oneshot reply }" --> App
     LLM <-->|HTTPS + SSE| Provider[(OpenRouter / ...)]
@@ -354,3 +354,13 @@ flowchart TD
   the old one, so a crash can't leave half a file.
 - `/profile` with no name lists every profile with the model it would use,
   remembered or configured.
+
+## 8. Routing
+
+With a `[router]` section in the config, the agent asks Jev about each turn
+before it calls the model. Jev sees the new message and a few recent ones, and
+the answer picks a target: a profile and a model. The agent sends the turn
+there. If Jev can't decide or can't be reached, the `fallback` target is used.
+The TUI shows the choice as a `→ target · model` line and in the status line.
+`/route on` and `/route off` switch it, and `/model` and `/profile` turn it
+off. See [ADR 4](adr/0004-route-each-turn-with-jev.md) for the reasons.

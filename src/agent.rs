@@ -77,7 +77,6 @@ pub enum Cmd {
         cancel: CancellationToken,
     },
     SetModel(String),
-    #[allow(dead_code)] // The TUI sends this in the next task.
     SetRouting(bool),
     Clear,
 }
@@ -104,13 +103,11 @@ pub enum UiEvent {
         model: String,
     },
     /// Where Jev sent this turn. `line` is for the transcript.
-    #[allow(dead_code)] // The TUI reads target and model in the next task.
     Routed {
         target: String,
         model: String,
         line: String,
     },
-    #[allow(dead_code)] // The TUI reads this in the next task.
     RoutingChanged(bool),
     Info(String),
     Error(String),

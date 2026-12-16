@@ -30,6 +30,7 @@ https://openrouter.ai/keys.
 | PgUp/PgDn, ↑/↓, End | scroll the transcript |
 | `/model <name>` | switch model (remembered for the profile) |
 | `/profile [name]` | switch profile, or list them |
+| `/route [on\|off]` | show routing, or switch it on or off |
 | `/login` | sign in to OpenRouter (saves the key to the Keychain) |
 | `/clear` | new conversation |
 
