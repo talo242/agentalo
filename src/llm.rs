@@ -27,7 +27,7 @@ impl std::error::Error for Cancelled {}
 
 /// The error and its causes on one line. For reqwest the cause (refused, DNS,
 /// TLS) is in `source()`, not in the top message.
-fn error_chain(e: &dyn std::error::Error) -> String {
+pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
     let mut text = e.to_string();
     let mut source = e.source();
     while let Some(cause) = source {

@@ -1,6 +1,5 @@
-//! Builds the request for Jev and reads its answer. No network here.
-
-// Used from the agent in a later change.
+//! Asks Jev, through the decisions API, where each turn should go: builds the
+//! request from the recent conversation, sends it, and reads the answer.
 
 use std::time::Duration;
 
@@ -9,7 +8,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{RouteMode, RouterConfig};
-use crate::llm::{Cancelled, Message};
+use crate::llm::{Cancelled, Message, error_chain};
 
 /// Longest state we send, in chars.
 pub const STATE_CAP: usize = 8000;
@@ -19,6 +18,8 @@ pub const NEW_MESSAGE_CAP: usize = 4000;
 pub const EXCERPT: usize = 300;
 /// Longest excerpt of a user or assistant message, in chars.
 const MESSAGE_EXCERPT: usize = 1000;
+/// Longest reason shown when Jev can't decide, in chars.
+pub const REASON_EXCERPT: usize = 150;
 
 /// The chosen target and the probabilities to show, most likely first.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,7 +29,7 @@ pub struct Verdict {
 }
 
 /// Cuts `text` to `max` chars and marks the cut with "…".
-fn excerpt(text: &str, max: usize) -> String {
+pub(crate) fn excerpt(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_string(),
@@ -227,7 +228,8 @@ impl Decider {
                 if e.is_timeout() {
                     anyhow::anyhow!("timeout after 5 s")
                 } else {
-                    anyhow::anyhow!("could not reach the decisions API")
+                    let reason = format!("could not reach the decisions API: {}", error_chain(&e));
+                    anyhow::anyhow!(excerpt(&reason, REASON_EXCERPT))
                 }
             })?,
         };
@@ -235,10 +237,16 @@ impl Decider {
         let text = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(Cancelled.into()),
-            t = response.text() => t.unwrap_or_default(),
+            t = response.text() => match t {
+                Err(e) if e.is_timeout() => bail!("timeout after 5 s"),
+                t => t.unwrap_or_default(),
+            },
         };
         if !status.is_success() {
-            bail!("decisions API returned {status}: {}", text.trim());
+            bail!(
+                "decisions API returned {status}: {}",
+                excerpt(text.trim(), REASON_EXCERPT)
+            );
         }
         serde_json::from_str(&text).context("decisions API sent invalid JSON")
     }
@@ -276,18 +284,19 @@ impl Route {
 }
 
 /// Asks Jev where to send this turn. Only `Cancelled` is an error;
-/// any other failure sends the turn to the fallback target.
+/// any other failure sends the turn to the fallback target. Without a
+/// decider, `decider` holds the reason.
 pub async fn route(
     cfg: &RouterConfig,
-    decider: Option<&Decider>,
+    decider: Result<&Decider, String>,
     history: &[Message],
     new_message: &str,
     cancel: &CancellationToken,
 ) -> Result<Route> {
     let request = request_body(cfg, build_state(cfg, history, new_message));
     let outcome = match decider {
-        None => Err(anyhow::anyhow!("no key for router profile")),
-        Some(decider) => decider.decide(&request, cancel).await,
+        Err(reason) => Err(anyhow::anyhow!(reason)),
+        Ok(decider) => decider.decide(&request, cancel).await,
     };
     let (target, probabilities, fallback_reason, cost, response) = match outcome {
         Err(e) if e.is::<Cancelled>() => return Err(e),
@@ -624,12 +633,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decide_http_error_body_is_excerpted() {
+        let (url, _rx) = mock(500, &"x".repeat(2000)).await;
+        let decider = Decider::new(&url, Some("k".into()));
+        let err = decider.decide(&json!({}), &live()).await.unwrap_err();
+        let text = err.to_string();
+        assert!(text.ends_with('…'), "{text}");
+        assert!(text.chars().count() < REASON_EXCERPT + 60, "{text}");
+    }
+
+    #[tokio::test]
     async fn route_uses_verdict() {
         let reply =
             r#"{"answers":{"local_ok":{"type":"noul","noul":0.9}},"usage":{"cost":2.36e-05}}"#;
         let (url, _rx) = mock(200, reply).await;
         let decider = Decider::new(&url, Some("k".into()));
-        let route = route(&cfg(RouteMode::YesNo), Some(&decider), &[], "hi", &live())
+        let route = route(&cfg(RouteMode::YesNo), Ok(&decider), &[], "hi", &live())
             .await
             .unwrap();
         assert_eq!(route.target, "local");
@@ -641,9 +660,15 @@ mod tests {
 
     #[tokio::test]
     async fn route_without_key_falls_back() {
-        let route = route(&cfg(RouteMode::YesNo), None, &[], "hi", &live())
-            .await
-            .unwrap();
+        let route = route(
+            &cfg(RouteMode::YesNo),
+            Err("no key for router profile".into()),
+            &[],
+            "hi",
+            &live(),
+        )
+        .await
+        .unwrap();
         assert_eq!(route.target, "cloud");
         assert_eq!(route.model, "qwen/qwen3-coder");
         assert_eq!(
@@ -655,11 +680,33 @@ mod tests {
     #[tokio::test]
     async fn route_unreachable_falls_back() {
         let decider = Decider::new("http://127.0.0.1:1", Some("k".into()));
-        let route = route(&cfg(RouteMode::YesNo), Some(&decider), &[], "hi", &live())
+        let route = route(&cfg(RouteMode::YesNo), Ok(&decider), &[], "hi", &live())
             .await
             .unwrap();
         assert_eq!(route.target, "cloud");
-        assert!(route.fallback_reason.is_some());
+        let reason = route.fallback_reason.unwrap();
+        assert!(
+            reason.starts_with("could not reach the decisions API: "),
+            "{reason}"
+        );
+        // The cause is kept, not just the top message.
+        assert!(reason.len() > "could not reach the decisions API: ".len() + 20);
+        assert!(reason.chars().count() <= REASON_EXCERPT + 1, "{reason}");
+    }
+
+    #[tokio::test]
+    async fn route_without_decider_gives_the_reason() {
+        let route = route(
+            &cfg(RouteMode::YesNo),
+            Err("api_key_cmd failed".into()),
+            &[],
+            "hi",
+            &live(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(route.target, "cloud");
+        assert_eq!(route.fallback_reason.as_deref(), Some("api_key_cmd failed"));
     }
 
     #[tokio::test]
@@ -667,7 +714,7 @@ mod tests {
         let reply = r#"{"answers":{"local_ok":{"type":"refusal"}}}"#;
         let (url, _rx) = mock(200, reply).await;
         let decider = Decider::new(&url, Some("k".into()));
-        let route = route(&cfg(RouteMode::YesNo), Some(&decider), &[], "hi", &live())
+        let route = route(&cfg(RouteMode::YesNo), Ok(&decider), &[], "hi", &live())
             .await
             .unwrap();
         assert_eq!(route.target, "cloud");
@@ -681,7 +728,7 @@ mod tests {
         let decider = Decider::new(&url, Some("k".into()));
         let cancel = live();
         cancel.cancel();
-        let err = route(&cfg(RouteMode::YesNo), Some(&decider), &[], "hi", &cancel)
+        let err = route(&cfg(RouteMode::YesNo), Ok(&decider), &[], "hi", &cancel)
             .await
             .unwrap_err();
         assert!(err.is::<Cancelled>());
