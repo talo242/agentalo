@@ -85,8 +85,8 @@ model = "qwen/qwen3-coder"
 description = "qwen/qwen3-coder on OpenRouter: solid coding model, good at tool use and multi-file changes, cheap"
 ```
 
-In `yes_no` mode Jev is asked whether `local` is good enough. A yes with
-confidence at or above `threshold` goes to `local`, anything else to `cloud`.
+In `yes_no` mode Jev is asked whether `local` is good enough. A yes with a
+probability at or above `threshold` goes to `local`, anything else to `cloud`.
 In `choice` mode Jev picks one of the targets. If Jev gives no decision, the
 `fallback` target is used. The descriptions are what Jev routes on, so tune
 them. Each target uses its own `model`, not the profile's remembered one. The
@@ -104,10 +104,12 @@ A profile gets its key from:
   `openrouter`. If no key is found, agentalo says the profile is not signed
   in and to run `agentalo login`.
 - `api_key_cmd`: a command that prints the key. agentalo runs it at startup,
-  before the TUI opens, and again on `/profile`. The key stays in agentalo's
-  memory and is never put in an environment variable. For example, from the
-  Keychain: `security find-generic-password -s openrouter -w`. Use it on its
-  own, not together with `api_key_keychain` or `api_key_env`.
+  before the TUI opens, and again on `/profile`. With routing on, it also runs
+  the first time each target (and the router profile) is used, and after
+  `/login`, so a Touch ID or 1Password prompt can appear mid-session. The key
+  stays in agentalo's memory and is never put in an environment variable. For
+  example, from the Keychain: `security find-generic-password -s openrouter -w`.
+  Use it on its own, not together with `api_key_keychain` or `api_key_env`.
 - `api_key_env`: the name of an environment variable that holds the key.
 
 `api_key_keychain` and `api_key_env` can be combined: the Keychain is tried
