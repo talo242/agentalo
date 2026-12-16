@@ -99,7 +99,11 @@ async fn main() -> Result<()> {
         )));
     }
     let telemetry = Telemetry::init();
-    tokio::spawn(Agent::new(client, event_tx, telemetry.clone(), store.clone()).run(cmd_rx));
+    let mut agent = Agent::new(client, event_tx, telemetry.clone(), store.clone());
+    if config.router.is_some() {
+        agent = agent.with_router(&config);
+    }
+    tokio::spawn(agent.run(cmd_rx));
 
     let mut app = App::new(config, &profile, cmd_tx, store);
     let mut terminal = ratatui::init();

@@ -25,6 +25,22 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+/// Returned (inside `anyhow::Error`) when the server can't be reached at all,
+/// so nothing was streamed and the request can safely go elsewhere.
+#[derive(Debug)]
+pub struct Unreachable {
+    pub url: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "could not reach {}: {}", self.url, self.reason)
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
 pub enum Message {
@@ -78,6 +94,7 @@ pub struct AssistantTurn {
     pub usage: Option<Usage>,
 }
 
+#[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     pub profile: Profile,
@@ -150,7 +167,10 @@ impl Client {
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(Cancelled.into()),
-            r = request.send() => r.with_context(|| format!("could not reach {url}"))?,
+            r = request.send() => r.map_err(|e| Unreachable {
+                url: url.clone(),
+                reason: e.to_string(),
+            })?,
         };
         if !response.status().is_success() {
             let status = response.status();
@@ -359,6 +379,24 @@ mod tests {
 
     use super::*;
     use tokio::sync::mpsc::unbounded_channel;
+
+    #[tokio::test]
+    async fn unreachable_server_is_typed() {
+        let profile: crate::config::Profile =
+            toml::from_str("base_url = \"http://127.0.0.1:1\"\nmodel = \"m\"").unwrap();
+        let client = Client::from_key(profile, Ok(None)).unwrap();
+        let (tx, _rx) = unbounded_channel();
+        let cancel = CancellationToken::new();
+        let err = client
+            .stream_chat(&[], &json!([]), &tx, &cancel)
+            .await
+            .unwrap_err();
+        assert!(err.is::<Unreachable>());
+        assert!(
+            err.to_string()
+                .starts_with("could not reach http://127.0.0.1:1")
+        );
+    }
 
     fn run(chunks: &[Value]) -> Result<AssistantTurn> {
         let (tx, _rx) = unbounded_channel();

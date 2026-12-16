@@ -2,7 +2,8 @@
 //! sends back events. One user message becomes a "turn": call the model, run the
 //! tools it asks for, send the results back, and repeat until it stops calling tools.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -12,8 +13,9 @@ use tokio::sync::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::config::Profile;
-use crate::llm::{Cancelled, Client, Message, Usage};
+use crate::config::{Config, Profile, RouterConfig};
+use crate::llm::{Cancelled, Client, Message, Unreachable, Usage};
+use crate::router::{self, Decider};
 use crate::state::Store;
 use crate::telemetry::{Outcome, Telemetry, Turn};
 use crate::tools::{self, ToolOutput};
@@ -43,6 +45,16 @@ fn outcome_of(result: &Result<()>) -> Outcome {
     }
 }
 
+/// The target to retry on, if the first step failed because the target was unreachable.
+fn retry_target(
+    route_target: &str,
+    fallback: &str,
+    step: usize,
+    err: &anyhow::Error,
+) -> Option<String> {
+    (step == 1 && err.is::<Unreachable>() && route_target != fallback).then(|| fallback.to_string())
+}
+
 /// What to tell the user at startup: nothing when tracing isn't configured.
 fn tracing_notice(telemetry: &Telemetry) -> Option<UiEvent> {
     if let Some(problem) = telemetry.problem() {
@@ -65,6 +77,8 @@ pub enum Cmd {
         cancel: CancellationToken,
     },
     SetModel(String),
+    #[allow(dead_code)] // The TUI sends this in the next task.
+    SetRouting(bool),
     Clear,
 }
 
@@ -89,13 +103,36 @@ pub enum UiEvent {
         name: String,
         model: String,
     },
+    /// Where Jev sent this turn. `line` is for the transcript.
+    #[allow(dead_code)] // The TUI reads target and model in the next task.
+    Routed {
+        target: String,
+        model: String,
+        line: String,
+    },
+    #[allow(dead_code)] // The TUI reads this in the next task.
+    RoutingChanged(bool),
     Info(String),
     Error(String),
     TurnDone,
 }
 
+/// Everything the agent needs to route turns.
+struct RouterState {
+    config: RouterConfig,
+    /// The profile used to call the decisions API.
+    router_profile: Profile,
+    /// One per target, with the target's model.
+    profiles: BTreeMap<String, Profile>,
+    enabled: bool,
+    /// `None` until the first routed turn; then the decider, or `None` without a key.
+    decider: Option<Option<Decider>>,
+    clients: HashMap<String, Arc<Client>>,
+}
+
 pub struct Agent {
-    client: Client,
+    client: Arc<Client>,
+    router: Option<RouterState>,
     messages: Vec<Message>,
     events: UnboundedSender<UiEvent>,
     telemetry: Telemetry,
@@ -110,7 +147,8 @@ impl Agent {
         store: Store,
     ) -> Self {
         Self {
-            client,
+            client: Arc::new(client),
+            router: None,
             messages: vec![Message::System {
                 content: system_prompt(),
             }],
@@ -120,15 +158,57 @@ impl Agent {
         }
     }
 
+    /// Turn on per-turn routing. Without a usable config, routing stays off.
+    pub fn with_router(mut self, config: &Config) -> Self {
+        let Some(router) = &config.router else {
+            return self;
+        };
+        let built = (|| -> Result<RouterState> {
+            let mut profiles = BTreeMap::new();
+            for name in router.targets.keys() {
+                profiles.insert(name.clone(), config.target_profile(name)?);
+            }
+            Ok(RouterState {
+                config: router.clone(),
+                router_profile: config.profile(&router.profile)?,
+                profiles,
+                enabled: true,
+                decider: None,
+                clients: HashMap::new(),
+            })
+        })();
+        self.router = built.ok();
+        self
+    }
+
+    fn routing_enabled(&self) -> bool {
+        self.router.as_ref().is_some_and(|r| r.enabled)
+    }
+
+    /// Stop routing because the user picked a model.
+    fn pin_routing(&mut self) {
+        if let Some(r) = self.router.as_mut().filter(|r| r.enabled) {
+            r.enabled = false;
+            let model = self.client.profile.model.clone();
+            self.send(UiEvent::RoutingChanged(false));
+            self.send(UiEvent::Info(format!(
+                "routing off (pinned to {model}); /route on to resume"
+            )));
+        }
+    }
+
     pub async fn run(mut self, mut commands: UnboundedReceiver<Cmd>) {
         if let Some(event) = tracing_notice(&self.telemetry) {
             self.send(event);
+        }
+        if self.router.is_some() {
+            self.send(UiEvent::RoutingChanged(self.routing_enabled()));
         }
         while let Some(cmd) = commands.recv().await {
             match cmd {
                 Cmd::User { text, cancel } => {
                     let mut turn = self.telemetry.turn(&text);
-                    let result = self.run_turn(text, &cancel, &mut turn).await;
+                    let result = self.handle_user(text, &cancel, &mut turn).await;
                     self.repair_history();
                     turn.finish(outcome_of(&result));
                     match result {
@@ -145,7 +225,8 @@ impl Agent {
                     // Fetching the key can wait on Touch ID, so keep it off the async threads.
                     match tokio::task::spawn_blocking(move || Client::new(profile)).await {
                         Ok(Ok(client)) => {
-                            self.client = client;
+                            self.client = Arc::new(client);
+                            self.pin_routing();
                             self.send_profile();
                             self.remember_model();
                         }
@@ -165,30 +246,161 @@ impl Agent {
                     self.send(UiEvent::TurnDone);
                 }
                 Cmd::SetModel(model) => {
-                    self.client.profile.model = model;
+                    Arc::make_mut(&mut self.client).profile.model = model;
+                    self.pin_routing();
                     self.send_profile();
                     self.remember_model();
                 }
+                Cmd::SetRouting(on) => match self.router.as_mut() {
+                    None => self.send(UiEvent::Error(
+                        "no [router] in the config (see README)".into(),
+                    )),
+                    Some(r) => {
+                        r.enabled = on;
+                        self.send(UiEvent::RoutingChanged(on));
+                    }
+                },
                 Cmd::Clear => self.messages.truncate(1),
             }
         }
     }
 
-    async fn run_turn(
+    /// The client for a target, built on first use.
+    async fn target_client(&mut self, target: &str) -> Result<Arc<Client>> {
+        let router = self.router.as_mut().context("routing is not set up")?;
+        if let Some(client) = router.clients.get(target) {
+            return Ok(client.clone());
+        }
+        let profile = router
+            .profiles
+            .get(target)
+            .with_context(|| format!("unknown router target '{target}'"))?
+            .clone();
+        // Fetching the key can wait on Touch ID, so keep it off the async threads.
+        let client = tokio::task::spawn_blocking(move || Client::new(profile))
+            .await
+            .context("building the client failed")??;
+        let client = Arc::new(client);
+        router.clients.insert(target.to_string(), client.clone());
+        Ok(client)
+    }
+
+    /// Asks Jev where the turn goes. Builds the decider on first use.
+    async fn route_turn(
+        &mut self,
+        text: &str,
+        cancel: &CancellationToken,
+        trace: &Turn,
+    ) -> Result<router::Route> {
+        if self.router.as_ref().is_some_and(|r| r.decider.is_none()) {
+            let profile = self.router.as_ref().map(|r| r.router_profile.clone());
+            let profile = profile.context("routing is not set up")?;
+            let base_url = profile.base_url.clone();
+            let key = tokio::task::spawn_blocking(move || profile.api_key()).await;
+            let decider = match key {
+                Ok(Ok(Some(key))) => Some(Decider::new(&base_url, Some(key))),
+                _ => None,
+            };
+            if let Some(r) = self.router.as_mut() {
+                r.decider = Some(decider);
+            }
+        }
+        let router = self.router.as_ref().context("routing is not set up")?;
+        let span = trace.route();
+        let route = router::route(
+            &router.config,
+            router.decider.as_ref().and_then(Option::as_ref),
+            &self.messages[1..],
+            text,
+            cancel,
+        )
+        .await?;
+        span.finish(&route);
+        Ok(route)
+    }
+
+    /// One user message: pick the model, then run the turn on it.
+    async fn handle_user(
         &mut self,
         text: String,
         cancel: &CancellationToken,
         trace: &mut Turn,
     ) -> Result<()> {
+        let mut client = self.client.clone();
+        // The routed target and the fallback, when routing picked one.
+        let mut routed: Option<(String, String)> = None;
+        let mut build_error = None;
+        if self.routing_enabled() {
+            let route = self.route_turn(&text, cancel, trace).await?;
+            self.send(UiEvent::Routed {
+                target: route.target.clone(),
+                model: route.model.clone(),
+                line: route.describe(),
+            });
+            if let Some(cost) = route.cost {
+                self.send(UiEvent::Usage(Usage {
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cost: Some(cost),
+                }));
+            }
+            let fallback = self
+                .router
+                .as_ref()
+                .map(|r| r.config.fallback.clone())
+                .unwrap_or_default();
+            match self.target_client(&route.target).await {
+                Ok(c) => client = c,
+                Err(e) => build_error = Some(e),
+            }
+            routed = Some((route.target, fallback));
+        }
+
+        let mut tried_fallback = false;
+        if let Some(e) = build_error {
+            let (target, fallback) = routed.as_ref().context("routing is not set up")?;
+            if target == fallback {
+                return Err(e);
+            }
+            self.send(UiEvent::Info(format!(
+                "{target} unreachable ({e:#}); retrying on {fallback}"
+            )));
+            client = self.target_client(fallback).await?;
+            tried_fallback = true;
+        }
+
         self.messages.push(Message::User { content: text });
+        let mut step = 0;
+        let result = self.run_steps(&client, cancel, trace, &mut step).await;
+        let (Err(e), Some((target, fallback)), false) = (&result, &routed, tried_fallback) else {
+            return result;
+        };
+        let Some(fallback) = retry_target(target, fallback, step, e) else {
+            return result;
+        };
+        self.send(UiEvent::Info(format!(
+            "{target} unreachable ({e:#}); retrying on {fallback}"
+        )));
+        let client = self.target_client(&fallback).await?;
+        self.run_steps(&client, cancel, trace, &mut 0).await
+    }
+
+    /// Model calls and tool runs until the model answers. `step` is the step in progress.
+    async fn run_steps(
+        &mut self,
+        client: &Arc<Client>,
+        cancel: &CancellationToken,
+        trace: &mut Turn,
+        reached: &mut usize,
+    ) -> Result<()> {
         let tool_defs = tools::definitions();
 
         for step in 1..=MAX_STEPS {
-            let generation = trace.generation(step, &self.client.profile.model, || {
-                self.client.request_body(&self.messages, &tool_defs)
+            *reached = step;
+            let generation = trace.generation(step, &client.profile.model, || {
+                client.request_body(&self.messages, &tool_defs)
             });
-            let turn = match self
-                .client
+            let turn = match client
                 .stream_chat(&self.messages, &tool_defs, &self.events, cancel)
                 .await
             {
@@ -330,7 +542,12 @@ impl Agent {
         .await;
         match result {
             Ok(Ok(client)) => {
-                self.client = client;
+                self.client = Arc::new(client);
+                // Cached clients and the decider hold the old key.
+                if let Some(r) = self.router.as_mut() {
+                    r.clients.clear();
+                    r.decider = None;
+                }
                 self.send(UiEvent::Info("signed in; key saved to the Keychain".into()));
                 if self.client.profile.name != "openrouter" {
                     self.send(UiEvent::Info(
@@ -386,6 +603,25 @@ fn system_prompt() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_only_an_unreachable_first_step_off_the_fallback() {
+        let down: anyhow::Error = Unreachable {
+            url: "u".into(),
+            reason: "r".into(),
+        }
+        .into();
+        assert_eq!(
+            retry_target("local", "cloud", 1, &down).as_deref(),
+            Some("cloud")
+        );
+        assert_eq!(retry_target("local", "cloud", 2, &down), None);
+        assert_eq!(retry_target("cloud", "cloud", 1, &down), None);
+        assert_eq!(
+            retry_target("local", "cloud", 1, &anyhow::anyhow!("boom")),
+            None
+        );
+    }
 
     #[test]
     fn maps_turn_results_to_outcomes() {

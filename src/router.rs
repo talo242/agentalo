@@ -1,7 +1,6 @@
 //! Builds the request for Jev and reads its answer. No network here.
 
 // Used from the agent in a later change.
-#![allow(dead_code)]
 
 use std::time::Duration;
 

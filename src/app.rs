@@ -257,6 +257,8 @@ impl App {
                 self.profile = name;
                 self.model = model;
             }
+            UiEvent::Routed { line, .. } => self.info(line),
+            UiEvent::RoutingChanged(_) => {}
             UiEvent::Info(text) => self.info(text),
             UiEvent::Error(text) => self.error(text),
             UiEvent::TurnDone => {

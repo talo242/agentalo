@@ -233,8 +233,6 @@ impl Turn {
         ToolSpan(Some((inner.clone(), self.cx.with_span(span))))
     }
 
-    // Task 5 wires this into the agent loop and removes the allow.
-    #[allow(dead_code)]
     pub fn route(&self) -> RouteSpan {
         let Some(inner) = &self.inner else {
             return RouteSpan(None);
@@ -325,7 +323,6 @@ impl Generation {
 /// Ends when dropped, finished or not.
 pub struct RouteSpan(Option<SdkSpan>);
 
-#[allow(dead_code)] // Task 5 uses it.
 impl RouteSpan {
     pub fn finish(self, route: &Route) {
         let Some(mut span) = self.0 else { return };

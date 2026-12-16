@@ -80,7 +80,7 @@ impl Profile {
 
 /// A profile that reads its key from the Keychain has none yet. `agentalo login`
 /// (or `/login` in the TUI) fixes it, so the TUI can still start.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NotSignedIn {
     pub profile: String,
     pub env: Option<String>,
@@ -150,7 +150,6 @@ pub enum RouteMode {
 }
 
 /// A place a turn can be sent: a profile and the model to use there.
-#[allow(dead_code)] // Read by the router code that follows.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RouteTarget {
     pub profile: String,
@@ -159,7 +158,6 @@ pub struct RouteTarget {
     pub description: String,
 }
 
-#[allow(dead_code)] // Read by the router code that follows.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RouterConfig {
     #[serde(default = "default_router_model")]
@@ -282,7 +280,6 @@ impl Config {
         Ok(())
     }
 
-    #[allow(dead_code)] // Used by the router code that follows.
     /// The target's profile, with the target's model instead of the profile's.
     pub fn target_profile(&self, target: &str) -> Result<Profile> {
         let router = self.router.as_ref().context("no [router] in the config")?;
