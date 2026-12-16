@@ -3,10 +3,14 @@
 // Used from the agent in a later change.
 #![allow(dead_code)]
 
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::{RouteMode, RouterConfig};
-use crate::llm::Message;
+use crate::llm::{Cancelled, Message};
 
 /// Longest state we send, in chars.
 pub const STATE_CAP: usize = 8000;
@@ -192,6 +196,139 @@ pub fn interpret(cfg: &RouterConfig, response: &Value) -> Result<Verdict, String
     }
 }
 
+/// Calls `POST /decisions`.
+pub struct Decider {
+    http: reqwest::Client,
+    url: String,
+    api_key: Option<String>,
+}
+
+impl Decider {
+    pub fn new(base_url: &str, api_key: Option<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_default();
+        Self {
+            http,
+            url: format!("{}/decisions", base_url.trim_end_matches('/')),
+            api_key,
+        }
+    }
+
+    pub async fn decide(&self, body: &Value, cancel: &CancellationToken) -> Result<Value> {
+        let Some(key) = &self.api_key else {
+            bail!("no key for router profile");
+        };
+        let request = self.http.post(&self.url).bearer_auth(key).json(body);
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Cancelled.into()),
+            r = request.send() => r.map_err(|e| {
+                if e.is_timeout() {
+                    anyhow::anyhow!("timeout after 5 s")
+                } else {
+                    anyhow::anyhow!("could not reach the decisions API")
+                }
+            })?,
+        };
+        let status = response.status();
+        let text = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Cancelled.into()),
+            t = response.text() => t.unwrap_or_default(),
+        };
+        if !status.is_success() {
+            bail!("decisions API returned {status}: {}", text.trim());
+        }
+        serde_json::from_str(&text).context("decisions API sent invalid JSON")
+    }
+}
+
+/// Where a turn goes, and why.
+#[derive(Debug, Clone)]
+pub struct Route {
+    pub target: String,
+    pub model: String,
+    pub probabilities: Vec<(String, f64)>,
+    pub fallback_reason: Option<String>,
+    /// `usage.cost` from the response.
+    pub cost: Option<f64>,
+    /// The body sent, for tracing.
+    pub request: Value,
+    /// The raw response, for tracing.
+    pub response: Option<Value>,
+}
+
+impl Route {
+    /// One line for the transcript.
+    pub fn describe(&self) -> String {
+        let detail = match &self.fallback_reason {
+            Some(reason) => format!("router failed: {reason}"),
+            None => self
+                .probabilities
+                .iter()
+                .map(|(name, p)| format!("{name} {p:.2}"))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        };
+        format!("→ {} · {}   ({detail})", self.target, self.model)
+    }
+}
+
+/// Asks Jev where to send this turn. Only `Cancelled` is an error;
+/// any other failure sends the turn to the fallback target.
+pub async fn route(
+    cfg: &RouterConfig,
+    decider: Option<&Decider>,
+    history: &[Message],
+    new_message: &str,
+    cancel: &CancellationToken,
+) -> Result<Route> {
+    let request = request_body(cfg, build_state(cfg, history, new_message));
+    let outcome = match decider {
+        None => Err(anyhow::anyhow!("no key for router profile")),
+        Some(decider) => decider.decide(&request, cancel).await,
+    };
+    let (target, probabilities, fallback_reason, cost, response) = match outcome {
+        Err(e) if e.is::<Cancelled>() => return Err(e),
+        Err(e) => (
+            cfg.fallback.clone(),
+            Vec::new(),
+            Some(e.to_string()),
+            None,
+            None,
+        ),
+        Ok(response) => {
+            let cost = response.pointer("/usage/cost").and_then(Value::as_f64);
+            match interpret(cfg, &response) {
+                Ok(v) => (v.target, v.probabilities, None, cost, Some(response)),
+                Err(reason) => (
+                    cfg.fallback.clone(),
+                    Vec::new(),
+                    Some(reason),
+                    cost,
+                    Some(response),
+                ),
+            }
+        }
+    };
+    let model = cfg
+        .targets
+        .get(&target)
+        .map(|t| t.model.clone())
+        .unwrap_or_default();
+    Ok(Route {
+        target,
+        model,
+        probabilities,
+        fallback_reason,
+        cost,
+        request,
+        response,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,7 +339,12 @@ mod tests {
     fn cfg(mode: RouteMode) -> RouterConfig {
         let target = |description: &str| RouteTarget {
             profile: "p".into(),
-            model: "m".into(),
+            model: if description == "small and fast" {
+                "qwen3-4b"
+            } else {
+                "qwen/qwen3-coder"
+            }
+            .into(),
             description: description.into(),
         };
         let mut targets = BTreeMap::new();
@@ -411,6 +553,164 @@ mod tests {
         assert_eq!(
             interpret(&cfg(RouteMode::YesNo), &r),
             Err("unexpected answer".into())
+        );
+    }
+
+    use crate::llm::Cancelled;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Answers one request with `status` and `body`; returns the base URL and the request text.
+    async fn mock(status: u16, body: &str) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let body = body.to_string();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                data.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&data).to_string();
+                if let Some(at) = text.find("\r\n\r\n") {
+                    let length = text[..at]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if data.len() >= at + 4 + length || n == 0 {
+                        break;
+                    }
+                } else if n == 0 {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&data).to_string());
+        });
+        (url, rx)
+    }
+
+    fn live() -> CancellationToken {
+        CancellationToken::new()
+    }
+
+    #[tokio::test]
+    async fn decide_posts_to_decisions_with_bearer() {
+        let (url, rx) = mock(200, "{}").await;
+        let decider = Decider::new(&url, Some("k".into()));
+        let body = request_body(&cfg(RouteMode::YesNo), "s".into());
+        decider.decide(&body, &live()).await.unwrap();
+        let request = rx.await.unwrap();
+        assert!(request.starts_with("POST /api/v1/decisions "));
+        assert!(request.to_lowercase().contains("authorization: bearer k"));
+        assert!(request.contains("\"model\":\"typesafe/jev-1.14\""));
+    }
+
+    #[tokio::test]
+    async fn decide_http_error_includes_status() {
+        let (url, _rx) = mock(500, "boom").await;
+        let decider = Decider::new(&url, Some("k".into()));
+        let err = decider.decide(&json!({}), &live()).await.unwrap_err();
+        assert!(err.to_string().contains("500"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn route_uses_verdict() {
+        let reply =
+            r#"{"answers":{"local_ok":{"type":"noul","noul":0.9}},"usage":{"cost":2.36e-05}}"#;
+        let (url, _rx) = mock(200, reply).await;
+        let decider = Decider::new(&url, Some("k".into()));
+        let route = route(&cfg(RouteMode::YesNo), Some(&decider), &[], "hi", &live())
+            .await
+            .unwrap();
+        assert_eq!(route.target, "local");
+        assert_eq!(route.model, "qwen3-4b");
+        assert_eq!(route.cost, Some(2.36e-05));
+        assert_eq!(route.fallback_reason, None);
+        assert!(route.response.is_some());
+    }
+
+    #[tokio::test]
+    async fn route_without_key_falls_back() {
+        let route = route(&cfg(RouteMode::YesNo), None, &[], "hi", &live())
+            .await
+            .unwrap();
+        assert_eq!(route.target, "cloud");
+        assert_eq!(route.model, "qwen/qwen3-coder");
+        assert_eq!(
+            route.fallback_reason.as_deref(),
+            Some("no key for router profile")
+        );
+    }
+
+    #[tokio::test]
+    async fn route_unreachable_falls_back() {
+        let decider = Decider::new("http://127.0.0.1:1", Some("k".into()));
+        let route = route(&cfg(RouteMode::YesNo), Some(&decider), &[], "hi", &live())
+            .await
+            .unwrap();
+        assert_eq!(route.target, "cloud");
+        assert!(route.fallback_reason.is_some());
+    }
+
+    #[tokio::test]
+    async fn route_refusal_falls_back() {
+        let reply = r#"{"answers":{"local_ok":{"type":"refusal"}}}"#;
+        let (url, _rx) = mock(200, reply).await;
+        let decider = Decider::new(&url, Some("k".into()));
+        let route = route(&cfg(RouteMode::YesNo), Some(&decider), &[], "hi", &live())
+            .await
+            .unwrap();
+        assert_eq!(route.target, "cloud");
+        assert_eq!(route.fallback_reason.as_deref(), Some("refused"));
+    }
+
+    #[tokio::test]
+    async fn route_cancelled_returns_cancelled() {
+        let reply = r#"{"answers":{"local_ok":{"type":"noul","noul":0.9}}}"#;
+        let (url, _rx) = mock(200, reply).await;
+        let decider = Decider::new(&url, Some("k".into()));
+        let cancel = live();
+        cancel.cancel();
+        let err = route(&cfg(RouteMode::YesNo), Some(&decider), &[], "hi", &cancel)
+            .await
+            .unwrap_err();
+        assert!(err.is::<Cancelled>());
+    }
+
+    #[test]
+    fn describe_formats() {
+        let mut r = Route {
+            target: "local".into(),
+            model: "qwen3-4b".into(),
+            probabilities: vec![("local".into(), 0.9)],
+            fallback_reason: None,
+            cost: None,
+            request: json!({}),
+            response: None,
+        };
+        assert_eq!(r.describe(), "→ local · qwen3-4b   (local 0.90)");
+        r.target = "cloud".into();
+        r.model = "qwen/qwen3-coder".into();
+        r.probabilities = vec![("cloud".into(), 0.79), ("local".into(), 0.21)];
+        assert_eq!(
+            r.describe(),
+            "→ cloud · qwen/qwen3-coder   (cloud 0.79 · local 0.21)"
+        );
+        r.fallback_reason = Some("timeout".into());
+        assert_eq!(
+            r.describe(),
+            "→ cloud · qwen/qwen3-coder   (router failed: timeout)"
         );
     }
 }
