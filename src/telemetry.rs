@@ -18,6 +18,7 @@ use rand::RngCore;
 use serde_json::{Value, json};
 
 use crate::llm::AssistantTurn;
+use crate::router::Route;
 use crate::tools::{Approval, ToolOutput};
 
 const DEFAULT_HOST: &str = "http://localhost:3000";
@@ -232,6 +233,15 @@ impl Turn {
         ToolSpan(Some((inner.clone(), self.cx.with_span(span))))
     }
 
+    // Task 5 wires this into the agent loop and removes the allow.
+    #[allow(dead_code)]
+    pub fn route(&self) -> RouteSpan {
+        let Some(inner) = &self.inner else {
+            return RouteSpan(None);
+        };
+        RouteSpan(Some(inner.start("route".to_string(), "span", &self.cx)))
+    }
+
     pub fn set_output(&mut self, text: &str) {
         if self.inner.is_some() {
             self.output = Some(text.to_string());
@@ -307,6 +317,52 @@ impl Generation {
                     json!({"total": cost}).to_string(),
                 ));
             }
+        }
+        span.end();
+    }
+}
+
+/// Ends when dropped, finished or not.
+pub struct RouteSpan(Option<SdkSpan>);
+
+#[allow(dead_code)] // Task 5 uses it.
+impl RouteSpan {
+    pub fn finish(self, route: &Route) {
+        let Some(mut span) = self.0 else { return };
+        span.set_attribute(KeyValue::new(
+            "langfuse.observation.input",
+            route.request.to_string(),
+        ));
+        let probabilities: serde_json::Map<String, Value> = route
+            .probabilities
+            .iter()
+            .map(|(name, p)| (name.clone(), json!(p)))
+            .collect();
+        let mut output = json!({
+            "target": route.target,
+            "model": route.model,
+            "probabilities": probabilities,
+            "fallback_reason": route.fallback_reason,
+        });
+        if let Some(response) = &route.response {
+            output["response"] = response.clone();
+        }
+        span.set_attribute(KeyValue::new(
+            "langfuse.observation.output",
+            output.to_string(),
+        ));
+        if let Some(cost) = route.cost {
+            span.set_attribute(KeyValue::new(
+                "langfuse.observation.cost_details",
+                json!({"total": cost}).to_string(),
+            ));
+        }
+        if let Some(reason) = &route.fallback_reason {
+            span.set_attribute(KeyValue::new("langfuse.observation.level", "WARNING"));
+            span.set_attribute(KeyValue::new(
+                "langfuse.observation.status_message",
+                reason.clone(),
+            ));
         }
         span.end();
     }
@@ -575,6 +631,73 @@ mod tests {
         let spans = exporter.get_finished_spans().unwrap();
         let tool = spans.iter().find(|s| s.name == "bash").unwrap();
         assert_eq!(attr(tool, "langfuse.observation.level").unwrap(), "ERROR");
+    }
+
+    fn sample_route(fallback: Option<&str>) -> crate::router::Route {
+        crate::router::Route {
+            target: "local".into(),
+            model: "m".into(),
+            probabilities: vec![("local".into(), 0.9), ("cloud".into(), 0.1)],
+            fallback_reason: fallback.map(str::to_string),
+            cost: Some(0.001),
+            request: json!({"q": 1}),
+            response: Some(json!({"r": 2})),
+        }
+    }
+
+    #[test]
+    fn route_span_is_child_of_turn_with_output() {
+        let (exporter, t) = setup();
+        let turn = t.turn("hi");
+        turn.route().finish(&sample_route(None));
+        turn.finish(Outcome::Done);
+        let spans = exporter.get_finished_spans().unwrap();
+        let route = spans.iter().find(|s| s.name == "route").unwrap();
+        let turn_s = spans.iter().find(|s| s.name == "turn").unwrap();
+        assert_eq!(route.parent_span_id, turn_s.span_context.span_id());
+        assert_eq!(attr(route, "langfuse.observation.type").unwrap(), "span");
+        let out = attr(route, "langfuse.observation.output").unwrap();
+        assert!(out.contains("\"target\":\"local\""));
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["probabilities"], json!({"local": 0.9, "cloud": 0.1}));
+        assert_eq!(out["response"], json!({"r": 2}));
+        assert_eq!(
+            attr(route, "langfuse.observation.input").unwrap(),
+            r#"{"q":1}"#
+        );
+        assert_eq!(
+            attr(route, "langfuse.observation.cost_details").unwrap(),
+            r#"{"total":0.001}"#
+        );
+        assert!(attr(route, "langfuse.observation.level").is_none());
+    }
+
+    #[test]
+    fn route_fallback_is_a_warning() {
+        let (exporter, t) = setup();
+        let turn = t.turn("hi");
+        turn.route().finish(&sample_route(Some("timeout")));
+        turn.finish(Outcome::Done);
+        let spans = exporter.get_finished_spans().unwrap();
+        let route = spans.iter().find(|s| s.name == "route").unwrap();
+        assert_eq!(
+            attr(route, "langfuse.observation.level").unwrap(),
+            "WARNING"
+        );
+        assert_eq!(
+            attr(route, "langfuse.observation.status_message").unwrap(),
+            "timeout"
+        );
+    }
+
+    #[test]
+    fn dropped_route_is_still_exported() {
+        let (exporter, t) = setup();
+        let turn = t.turn("hi");
+        drop(turn.route());
+        turn.finish(Outcome::Done);
+        let spans = exporter.get_finished_spans().unwrap();
+        assert!(spans.iter().any(|s| s.name == "route"));
     }
 
     fn approved(answer: bool, asked: SystemTime, answered: SystemTime) -> Approval {
