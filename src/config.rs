@@ -167,7 +167,7 @@ pub struct RouterConfig {
     pub profile: String,
     #[serde(default = "default_route_mode")]
     pub mode: RouteMode,
-    /// `yes_no` only: the lowest confidence that still counts as a yes.
+    /// `yes_no` only: the lowest probability of a yes that still picks `local`.
     #[serde(default = "default_threshold")]
     pub threshold: f64,
     /// Earlier messages Jev sees along with the new one.
@@ -263,6 +263,12 @@ impl Config {
             bail!(
                 "router fallback '{}' is not one of the targets",
                 router.fallback
+            );
+        }
+        if !(0.0..=1.0).contains(&router.threshold) {
+            bail!(
+                "router threshold {} must be between 0 and 1",
+                router.threshold
             );
         }
         match router.mode {
@@ -471,6 +477,20 @@ mod tests {
     fn choice_needs_two_targets() {
         let text = "[router]\nmode = \"choice\"\nfallback = \"a\"\n[router.targets.a]\nprofile = \"openrouter\"\nmodel = \"m\"\ndescription = \"d\"\n";
         assert!(router_err(text).contains("two"));
+    }
+
+    #[test]
+    fn router_rejects_threshold_outside_zero_to_one() {
+        for bad in ["1.5", "-0.1", "nan"] {
+            let err = router_err(&format!("[router]\nthreshold = {bad}\n{TARGETS}"));
+            assert!(err.contains("threshold"), "{err}");
+            assert!(err.to_lowercase().contains(bad), "{err}");
+        }
+        for ok in ["0.0", "1.0"] {
+            assert!(
+                Config::load_from_str(&format!("[router]\nthreshold = {ok}\n{TARGETS}")).is_ok()
+            );
+        }
     }
 
     #[test]
