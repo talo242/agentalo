@@ -58,6 +58,42 @@ Each profile starts with the last model you used in it (`/model` or
 `~/.local/state/agentalo/state.toml` (or under `$XDG_STATE_HOME`). Delete
 the file to go back to the configured models.
 
+### Router
+
+Optional. With a `[router]` section, agentalo asks Jev before each turn
+whether it should go to a local or a cloud model. See
+[ADR 4](docs/adr/0004-route-each-turn-with-jev.md).
+
+```toml
+[router]
+model = "typesafe/jev-1.14"
+profile = "openrouter"      # base URL and key used to call the decisions API
+mode = "yes_no"             # or "choice"
+threshold = 0.5             # yes_no only
+recent_messages = 6         # earlier messages Jev sees with the new one
+fallback = "cloud"          # target used when Jev gives no decision
+
+[router.targets.local]
+profile = "lmstudio"
+model = "qwen3-4b"
+description = "qwen3-4b running locally: fast and free; fine for chit-chat, quick facts and tiny single-file edits; unreliable at multi-step tool use"
+
+[router.targets.cloud]
+profile = "openrouter"
+model = "qwen/qwen3-coder"
+description = "qwen/qwen3-coder on OpenRouter: solid coding model, good at tool use and multi-file changes, cheap"
+```
+
+In `yes_no` mode Jev is asked whether `local` is good enough. A yes with
+confidence at or above `threshold` goes to `local`, anything else to `cloud`.
+In `choice` mode Jev picks one of the targets. If Jev gives no decision, the
+`fallback` target is used. The descriptions are what Jev routes on, so tune
+them. Each target uses its own `model`, not the profile's remembered one. The
+config is checked at load time: every profile must exist, `fallback` must name
+a target, `yes_no` needs targets `local` and `cloud`, and `choice` needs at
+least two targets. `/route` shows the mode and targets, and `/route on` or
+`/route off` switches routing. `/model` and `/profile` turn routing off.
+
 ### API keys
 
 A profile gets its key from:

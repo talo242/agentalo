@@ -135,6 +135,71 @@ pub struct Config {
     pub default_profile: String,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
+    #[serde(default)]
+    pub router: Option<RouterConfig>,
+}
+
+/// How Jev's answer picks a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteMode {
+    /// Ask whether `local` is good enough; otherwise use `cloud`.
+    YesNo,
+    /// Let Jev choose one of the targets.
+    Choice,
+}
+
+/// A place a turn can be sent: a profile and the model to use there.
+#[allow(dead_code)] // Read by the router code that follows.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RouteTarget {
+    pub profile: String,
+    pub model: String,
+    /// What Jev reads to decide. It is the main thing to tune.
+    pub description: String,
+}
+
+#[allow(dead_code)] // Read by the router code that follows.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RouterConfig {
+    #[serde(default = "default_router_model")]
+    pub model: String,
+    /// Profile whose base URL and key are used to call the decisions API.
+    #[serde(default = "default_profile")]
+    pub profile: String,
+    #[serde(default = "default_route_mode")]
+    pub mode: RouteMode,
+    /// `yes_no` only: the lowest confidence that still counts as a yes.
+    #[serde(default = "default_threshold")]
+    pub threshold: f64,
+    /// Earlier messages Jev sees along with the new one.
+    #[serde(default = "default_recent_messages")]
+    pub recent_messages: usize,
+    /// Target used when Jev gives no decision.
+    #[serde(default = "default_fallback")]
+    pub fallback: String,
+    #[serde(default)]
+    pub targets: BTreeMap<String, RouteTarget>,
+}
+
+fn default_router_model() -> String {
+    "typesafe/jev-1.14".into()
+}
+
+fn default_route_mode() -> RouteMode {
+    RouteMode::YesNo
+}
+
+fn default_threshold() -> f64 {
+    0.5
+}
+
+fn default_recent_messages() -> usize {
+    6
+}
+
+fn default_fallback() -> String {
+    "cloud".into()
 }
 
 fn default_profile() -> String {
@@ -177,7 +242,57 @@ impl Config {
         for (name, profile) in &mut config.profiles {
             profile.name = name.clone();
         }
+        config.check_router()?;
         Ok(config)
+    }
+
+    fn check_router(&self) -> Result<()> {
+        let Some(router) = &self.router else {
+            return Ok(());
+        };
+        if !self.profiles.contains_key(&router.profile) {
+            bail!("router uses unknown profile '{}'", router.profile);
+        }
+        for (name, target) in &router.targets {
+            if !self.profiles.contains_key(&target.profile) {
+                bail!(
+                    "router target '{name}' uses unknown profile '{}'",
+                    target.profile
+                );
+            }
+        }
+        if !router.targets.contains_key(&router.fallback) {
+            bail!(
+                "router fallback '{}' is not one of the targets",
+                router.fallback
+            );
+        }
+        match router.mode {
+            RouteMode::YesNo => {
+                if !router.targets.contains_key("local") || !router.targets.contains_key("cloud") {
+                    bail!("router mode yes_no needs targets named 'local' and 'cloud'");
+                }
+            }
+            RouteMode::Choice => {
+                if router.targets.len() < 2 {
+                    bail!("router mode choice needs at least two targets");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Used by the router code that follows.
+    /// The target's profile, with the target's model instead of the profile's.
+    pub fn target_profile(&self, target: &str) -> Result<Profile> {
+        let router = self.router.as_ref().context("no [router] in the config")?;
+        let t = router
+            .targets
+            .get(target)
+            .with_context(|| format!("unknown router target '{target}'"))?;
+        let mut profile = self.profile(&t.profile)?;
+        profile.model = t.model.clone();
+        Ok(profile)
     }
 
     pub fn profile(&self, name: &str) -> Result<Profile> {
@@ -308,5 +423,72 @@ mod tests {
         let c = Config::load_from_str("").unwrap();
         assert_eq!(c.default_profile, "openrouter");
         assert_eq!(c.profiles.keys().collect::<Vec<_>>(), ["openrouter"]);
+    }
+
+    const TARGETS: &str = "[router.targets.local]\nprofile = \"openrouter\"\nmodel = \"small\"\ndescription = \"d\"\n[router.targets.cloud]\nprofile = \"openrouter\"\nmodel = \"big\"\ndescription = \"d\"\n";
+
+    fn router_err(text: &str) -> String {
+        format!("{:#}", Config::load_from_str(text).unwrap_err())
+    }
+
+    #[test]
+    fn router_absent_is_none() {
+        assert!(Config::load_from_str("").unwrap().router.is_none());
+    }
+
+    #[test]
+    fn router_defaults() {
+        let c = Config::load_from_str(&format!("[router]\n{TARGETS}")).unwrap();
+        let r = c.router.unwrap();
+        assert_eq!(r.model, "typesafe/jev-1.14");
+        assert_eq!(r.profile, "openrouter");
+        assert_eq!(r.mode, RouteMode::YesNo);
+        assert_eq!(r.threshold, 0.5);
+        assert_eq!(r.recent_messages, 6);
+        assert_eq!(r.fallback, "cloud");
+    }
+
+    #[test]
+    fn router_rejects_unknown_target_profile() {
+        let text = format!(
+            "[router]\n{}",
+            TARGETS.replacen("profile = \"openrouter\"", "profile = \"nope\"", 1)
+        );
+        assert!(router_err(&text).contains("nope"));
+    }
+
+    #[test]
+    fn router_rejects_unknown_fallback() {
+        let err = router_err(&format!("[router]\nfallback = \"x\"\n{TARGETS}"));
+        assert!(err.contains("fallback") && err.contains("'x'"));
+    }
+
+    #[test]
+    fn yes_no_needs_local_and_cloud() {
+        let text = "[router]\nfallback = \"a\"\n[router.targets.a]\nprofile = \"openrouter\"\nmodel = \"m\"\ndescription = \"d\"\n[router.targets.b]\nprofile = \"openrouter\"\nmodel = \"m\"\ndescription = \"d\"\n";
+        let err = router_err(text);
+        assert!(err.contains("local") && err.contains("cloud"));
+    }
+
+    #[test]
+    fn choice_needs_two_targets() {
+        let text = "[router]\nmode = \"choice\"\nfallback = \"a\"\n[router.targets.a]\nprofile = \"openrouter\"\nmodel = \"m\"\ndescription = \"d\"\n";
+        assert!(router_err(text).contains("two"));
+    }
+
+    #[test]
+    fn router_rejects_unknown_router_profile() {
+        let err = router_err(&format!("[router]\nprofile = \"nope\"\n{TARGETS}"));
+        assert!(err.contains("nope"));
+    }
+
+    #[test]
+    fn target_profile_uses_target_model() {
+        let c = Config::load_from_str(&format!("[router]\n{TARGETS}")).unwrap();
+        let p = c.target_profile("local").unwrap();
+        assert_eq!(p.model, "small");
+        assert_eq!(p.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(p.name, "openrouter");
+        assert!(c.target_profile("zzz").is_err());
     }
 }
