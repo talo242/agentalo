@@ -25,6 +25,19 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+/// The error and its causes on one line. For reqwest the cause (refused, DNS,
+/// TLS) is in `source()`, not in the top message.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
 /// Returned (inside `anyhow::Error`) when the server can't be reached at all,
 /// so nothing was streamed and the request can safely go elsewhere.
 #[derive(Debug)]
@@ -169,7 +182,7 @@ impl Client {
             _ = cancel.cancelled() => return Err(Cancelled.into()),
             r = request.send() => r.map_err(|e| Unreachable {
                 url: url.clone(),
-                reason: e.to_string(),
+                reason: error_chain(&e),
             })?,
         };
         if !response.status().is_success() {
@@ -392,6 +405,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.is::<Unreachable>());
+        let full = format!("{err:#}").to_lowercase();
+        assert!(
+            full.contains("refused") || full.contains("connect"),
+            "{full}"
+        );
         assert!(
             err.to_string()
                 .starts_with("could not reach http://127.0.0.1:1")
