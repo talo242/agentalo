@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Cmd, UiEvent};
 use crate::config::{Config, Profile};
+use crate::context::{Breakdown, Level, Window, div_round, format_count, gauge, thousands};
 use crate::state::Store;
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -31,6 +32,7 @@ const HELP: &str = "\
 /profile <name>   switch profile (no name: list them)
 /login            sign in to OpenRouter (saves key to Keychain)
 /clear            start a new conversation
+/context          show how full the context window is
 /quit             exit
 Enter send · Esc cancel · PgUp/PgDn/↑/↓ scroll · End jump to bottom · Ctrl-U clear input · Ctrl-C cancel or quit";
 
@@ -59,6 +61,12 @@ pub struct App {
     prompt_tokens: u64,
     completion_tokens: u64,
     cost: Option<f64>,
+    /// The context window of the current model, once known.
+    window: Option<Window>,
+    /// Tokens the conversation takes, and whether that is only an estimate.
+    context_used: (u64, bool),
+    /// The 80% notice shows once per conversation.
+    warned: bool,
     /// Lines scrolled up from the bottom of the transcript.
     scroll: usize,
     spinner: usize,
@@ -86,6 +94,9 @@ impl App {
             prompt_tokens: 0,
             completion_tokens: 0,
             cost: None,
+            window: None,
+            context_used: (0, true),
+            warned: false,
             scroll: 0,
             spinner: 0,
             quit: false,
@@ -198,11 +209,16 @@ impl App {
             }
             "clear" => {
                 self.entries.clear();
+                self.warned = false;
                 let _ = self.commands.send(Cmd::Clear);
                 self.info("new conversation");
             }
             "model" if arg.is_empty() => self.info(format!("model: {}", self.model)),
+            "context" => {
+                let _ = self.commands.send(Cmd::Context);
+            }
             "model" => {
+                self.window = None;
                 let _ = self.commands.send(Cmd::SetModel(arg.to_owned()));
             }
             "profile" if arg.is_empty() => {
@@ -220,6 +236,7 @@ impl App {
             }
             "profile" => match self.config.profile(arg) {
                 Ok(profile) => {
+                    self.window = None;
                     let _ = self.commands.send(Cmd::SetProfile(profile));
                 }
                 Err(e) => self.error(format!("{e:#}")),
@@ -252,10 +269,33 @@ impl App {
                     self.cost = Some(self.cost.unwrap_or(0.0) + cost);
                 }
             }
+            UiEvent::ContextWindow {
+                profile,
+                model,
+                window,
+            } => {
+                if profile == self.profile && model == self.model {
+                    self.window = Some(window);
+                    self.warn_if_nearly_full();
+                }
+            }
+            UiEvent::ContextUsed { tokens, estimated } => {
+                self.context_used = (tokens, estimated);
+                self.warn_if_nearly_full();
+            }
+            UiEvent::ContextReport {
+                breakdown,
+                used,
+                estimated,
+            } => {
+                let text = self.context_report(&breakdown, used, estimated);
+                self.info(text);
+            }
             UiEvent::ProfileChanged { name, model } => {
                 self.info(format!("now using profile {name} · model {model}"));
                 self.profile = name;
                 self.model = model;
+                self.window = None;
             }
             UiEvent::Info(text) => self.info(text),
             UiEvent::Error(text) => self.error(text),
@@ -265,6 +305,95 @@ impl App {
                 self.approval = None;
             }
         }
+    }
+
+    /// Once per conversation, say so when the window is 80% used.
+    fn warn_if_nearly_full(&mut self) {
+        let Some(window) = self
+            .window
+            .as_ref()
+            .and_then(|w| w.tokens)
+            .filter(|w| *w > 0)
+        else {
+            return;
+        };
+        let used = self.context_used.0;
+        if self.warned || used.saturating_mul(10) < window.saturating_mul(8) {
+            return;
+        }
+        self.warned = true;
+        let pct = div_round(used as u128 * 100, window as u128);
+        self.info(format!(
+            "context {pct}% full ({} of {}): /clear starts fresh",
+            format_count(used),
+            format_count(window)
+        ));
+    }
+
+    fn context_report(&self, b: &Breakdown, used: u64, estimated: bool) -> String {
+        let window = self.window.as_ref();
+        let known = window.and_then(|w| w.tokens).filter(|w| *w > 0);
+        let mut out = match (window, known) {
+            (Some(w), Some(t)) => format!(
+                "{} · window {} (from {})\n",
+                self.model,
+                thousands(t),
+                w.source.label()
+            ),
+            _ => format!(
+                "{} · window unknown: load the model in LM Studio or Ollama, or set context_window in the profile\n",
+                self.model
+            ),
+        };
+        let tilde = if estimated { "~" } else { "" };
+        match known {
+            Some(t) => {
+                let pct = div_round(used as u128 * 100, t as u128);
+                out += &format!(
+                    "used {tilde}{} ({pct}%) · free {}\n",
+                    thousands(used),
+                    thousands(t.saturating_sub(used))
+                );
+            }
+            None => out += &format!("used {tilde}{}\n", thousands(used)),
+        }
+        out.push('\n');
+        let base = known.unwrap_or(used).max(1);
+        let rows = [
+            ("system prompt", b.system),
+            ("tool definitions", b.tools),
+            ("your messages", b.user),
+            ("assistant", b.assistant),
+            ("tool results", b.tool_results),
+        ];
+        for (label, tokens) in rows {
+            let pct = div_round(tokens as u128 * 100, base as u128) as usize;
+            out += &format!(
+                "  {label:<18}{:>7} {pct:>3}%",
+                format!("~{}", format_count(tokens))
+            );
+            if pct >= 4 {
+                out.push(' ');
+                out += &"█".repeat(pct / 4);
+            }
+            out.push('\n');
+        }
+        out.push('\n');
+        out += &format!(
+            "session: {} in · {} out",
+            format_count(self.prompt_tokens),
+            format_count(self.completion_tokens)
+        );
+        if let Some(cost) = self.cost {
+            out += &format!(" · ${cost:.4}");
+        }
+        out.push('\n');
+        out += if estimated {
+            "breakdown estimated from text size"
+        } else {
+            "breakdown estimated from text size, scaled to the provider's count"
+        };
+        out
     }
 
     fn render(&mut self, frame: &mut Frame) {
@@ -324,18 +453,24 @@ impl App {
         } else {
             "ready".to_owned()
         };
+        let dim = Style::new().fg(Color::DarkGray);
+        let (text, level) = gauge(
+            self.context_used.0,
+            self.context_used.1,
+            self.window.as_ref().and_then(|w| w.tokens),
+        );
+        let gauge_style = match level {
+            Level::Normal => dim,
+            Level::Warn => Style::new().fg(Color::Yellow),
+            Level::Critical => Style::new().fg(Color::Red),
+        };
         let cost = self.cost.map(|c| format!(" │ ${c:.4}")).unwrap_or_default();
-        let status = format!(
-            " {} · {} │ {} in · {} out tokens{cost} │ {state}",
-            self.profile,
-            self.model,
-            format_count(self.prompt_tokens),
-            format_count(self.completion_tokens),
-        );
-        frame.render_widget(
-            Paragraph::new(status).style(Style::new().fg(Color::DarkGray)),
-            status_area,
-        );
+        let status = Line::from(vec![
+            Span::styled(format!(" {} · {} │ ", self.profile, self.model), dim),
+            Span::styled(text, gauge_style),
+            Span::styled(format!("{cost} │ {state}"), dim),
+        ]);
+        frame.render_widget(Paragraph::new(status), status_area);
     }
 
     fn transcript_lines(&self) -> Vec<Line<'static>> {
@@ -419,14 +554,6 @@ fn clean(line: &str) -> String {
         .collect()
 }
 
-fn format_count(n: u64) -> String {
-    match n {
-        0..1_000 => n.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1_000.0),
-        _ => format!("{:.2}M", n as f64 / 1_000_000.0),
-    }
-}
-
 pub async fn run(
     terminal: &mut DefaultTerminal,
     app: &mut App,
@@ -455,4 +582,161 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{Breakdown, Window, WindowSource};
+
+    fn app() -> (App, UnboundedReceiver<Cmd>) {
+        let config = Config::load_from_str(
+            "[profiles.t]\nbase_url = \"http://localhost:1/v1\"\nmodel = \"b\"\n",
+        )
+        .unwrap();
+        let profile = config.profile("t").unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let store = Store::at(std::env::temp_dir().join("agentalo-app-test-state.toml"));
+        (App::new(config, &profile, tx, store), rx)
+    }
+
+    fn window(tokens: Option<u64>, source: WindowSource) -> Window {
+        Window { tokens, source }
+    }
+
+    fn infos(app: &App) -> Vec<&str> {
+        app.entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Info(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn notices(app: &App) -> usize {
+        infos(app).iter().filter(|t| t.contains("% full")).count()
+    }
+
+    fn used(tokens: u64) -> UiEvent {
+        UiEvent::ContextUsed {
+            tokens,
+            estimated: false,
+        }
+    }
+
+    #[test]
+    fn stale_window_is_ignored() {
+        let (mut app, _rx) = app();
+        app.on_agent_event(UiEvent::ContextWindow {
+            profile: "t".into(),
+            model: "a".into(),
+            window: window(Some(8192), WindowSource::OpenRouter),
+        });
+        assert!(app.window.is_none());
+        app.on_agent_event(UiEvent::ContextWindow {
+            profile: "other".into(),
+            model: "b".into(),
+            window: window(Some(8192), WindowSource::OpenRouter),
+        });
+        assert!(app.window.is_none());
+        app.on_agent_event(UiEvent::ContextWindow {
+            profile: "t".into(),
+            model: "b".into(),
+            window: window(Some(8192), WindowSource::OpenRouter),
+        });
+        assert!(app.window.is_some());
+    }
+
+    #[test]
+    fn notice_once_at_80_percent() {
+        let (mut app, _rx) = app();
+        app.on_agent_event(UiEvent::ContextWindow {
+            profile: "t".into(),
+            model: "b".into(),
+            window: window(Some(1000), WindowSource::Profile),
+        });
+        app.on_agent_event(used(790));
+        assert_eq!(notices(&app), 0);
+        app.on_agent_event(used(800));
+        assert_eq!(notices(&app), 1);
+        assert!(infos(&app).contains(&"context 80% full (800 of 1.0k): /clear starts fresh"));
+        app.on_agent_event(used(900));
+        assert_eq!(notices(&app), 1);
+    }
+
+    #[test]
+    fn notice_when_the_window_arrives_late() {
+        let (mut app, _rx) = app();
+        app.on_agent_event(used(850));
+        assert_eq!(notices(&app), 0);
+        app.on_agent_event(UiEvent::ContextWindow {
+            profile: "t".into(),
+            model: "b".into(),
+            window: window(Some(1000), WindowSource::Profile),
+        });
+        assert_eq!(notices(&app), 1);
+    }
+
+    #[test]
+    fn clear_resets_used_and_notice() {
+        let (mut app, _rx) = app();
+        app.on_agent_event(UiEvent::ContextWindow {
+            profile: "t".into(),
+            model: "b".into(),
+            window: window(Some(1000), WindowSource::Profile),
+        });
+        app.on_agent_event(used(850));
+        app.command("clear");
+        assert!(!app.warned);
+        app.on_agent_event(used(850));
+        assert_eq!(notices(&app), 1);
+    }
+
+    #[test]
+    fn report_lists_parts_and_source() {
+        let (mut app, _rx) = app();
+        app.on_agent_event(UiEvent::ContextWindow {
+            profile: "t".into(),
+            model: "b".into(),
+            window: window(Some(131_072), WindowSource::OpenRouter),
+        });
+        app.on_agent_event(UiEvent::ContextReport {
+            breakdown: Breakdown {
+                system: 1_100,
+                tools: 600,
+                user: 3_400,
+                assistant: 9_800,
+                tool_results: 61_310,
+            },
+            used: 76_210,
+            estimated: false,
+        });
+        let text = infos(&app).last().unwrap().to_string();
+        assert!(text.contains("window 131,072 (from OpenRouter)"), "{text}");
+        assert!(text.contains("used 76,210 (58%) · free 54,862"), "{text}");
+        assert!(text.contains("tool results"), "{text}");
+        assert!(text.contains("~61.3k  47% ███████████"), "{text}");
+        assert!(
+            text.contains("breakdown estimated from text size"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn report_with_unknown_window() {
+        let (mut app, _rx) = app();
+        app.on_agent_event(UiEvent::ContextReport {
+            breakdown: Breakdown {
+                user: 100,
+                ..Breakdown::default()
+            },
+            used: 100,
+            estimated: true,
+        });
+        let text = infos(&app).last().unwrap().to_string();
+        assert!(text.contains("window unknown: load the model"), "{text}");
+        assert!(text.contains("used ~100"), "{text}");
+        assert!(!text.contains("free"), "{text}");
+    }
 }

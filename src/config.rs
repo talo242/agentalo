@@ -32,6 +32,9 @@ pub struct Profile {
     /// API key, as stored by `agentalo login`. Tried before `api_key_env`.
     #[serde(default)]
     pub api_key_keychain: Option<String>,
+    /// The model's context window in tokens. Overrides what the server reports.
+    #[serde(default)]
+    pub context_window: Option<u64>,
 }
 
 impl Profile {
@@ -151,6 +154,7 @@ fn builtin_profiles() -> [(&'static str, Profile); 1] {
             api_key_cmd: None,
             api_key_env: Some("OPENROUTER_API_KEY".into()),
             api_key_keychain: Some("openrouter".into()),
+            context_window: None,
         },
     )]
 }
@@ -212,7 +216,18 @@ mod tests {
             api_key_cmd: cmd.map(Into::into),
             api_key_env: env.map(Into::into),
             api_key_keychain: keychain.map(Into::into),
+            context_window: None,
         }
+    }
+
+    #[test]
+    fn config_reads_context_window() {
+        let c = Config::load_from_str(
+            "[profiles.a]\nbase_url = \"u\"\nmodel = \"m\"\ncontext_window = 32768\n[profiles.b]\nbase_url = \"u\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.profiles["a"].context_window, Some(32768));
+        assert_eq!(c.profiles["b"].context_window, None);
     }
 
     #[test]
