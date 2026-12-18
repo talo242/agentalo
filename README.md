@@ -75,6 +75,23 @@ with less. An unloaded local model shows `?` until it loads, which is usually
 after your first message. Set `context_window` to skip the lookup. See
 [ADR 3](docs/adr/0003-context-usage-and-window-discovery.md).
 
+### AGENTS.md
+
+agentalo adds the project's [`AGENTS.md`](https://agents.md) files to the
+system prompt. It reads the one at the root of the git repository and any in
+the folders from there down to where you started it. Outside a repository, it
+reads only the one in the starting directory. If files conflict, the closest
+one wins, and your own messages win over all of them.
+
+The transcript shows which files were loaded and roughly how big they are.
+They are sent with every request and count as "system prompt" in `/context`.
+After editing one, use `/clear` to load it again.
+
+The text goes to the model as instructions, so check `AGENTS.md` before
+running agentalo in a repository you don't trust. If Langfuse tracing is on,
+the text is also recorded in the traces. See
+[ADR 4](docs/adr/0004-agents-md-instructions.md).
+
 ### API keys
 
 A profile gets its key from:
@@ -107,6 +124,7 @@ conversation.
 - `src/oauth.rs`: OpenRouter browser sign-in (OAuth with PKCE)
 - `src/llm.rs`: OpenAI-compatible streaming client (SSE parsing, putting tool calls back together)
 - `src/agent.rs`: the agent loop: model → tools → model, cancellation, history repair
+- `src/instructions.rs`: finds and reads the project's `AGENTS.md` files
 - `src/tools.rs`: tool schemas and implementations
 - `src/app.rs`: the TUI
 

@@ -14,6 +14,7 @@ page explains how those pieces fit together, using the code as it is today.
 | `src/config.rs` | Profiles (base URL, model, where the API key comes from) |
 | `src/oauth.rs`, `src/keychain.rs` | OpenRouter sign-in and key storage ([ADR 1](adr/0001-openrouter-sign-in-with-keychain.md)) |
 | `src/context.rs` | Context window lookup, the usage breakdown and the status-line gauge ([ADR 3](adr/0003-context-usage-and-window-discovery.md)) |
+| `src/instructions.rs` | Finds the project's `AGENTS.md` files and words them for the system prompt ([ADR 4](adr/0004-agents-md-instructions.md)) |
 | `src/state.rs` | The last model used in each profile, kept between sessions |
 | `src/telemetry.rs` | Optional tracing to Langfuse over OpenTelemetry ([ADR 2](adr/0002-langfuse-tracing-over-otel.md)) |
 
@@ -180,7 +181,7 @@ The message types (`llm::Message`) are the OpenAI chat format:
 
 | Role | Holds | Added by |
 |---|---|---|
-| `system` | Instructions, OS, working directory | `Agent::new`, once |
+| `system` | Instructions, OS, working directory, the project's `AGENTS.md` files | `Agent::reset`, at startup and on `/clear` |
 | `user` | What you typed | `run_turn` |
 | `assistant` | Text and/or `tool_calls` (id, name, JSON arguments) | `run_turn`, after each step |
 | `tool` | The result for one `tool_call_id` | `run_turn`, after each tool runs |
@@ -196,9 +197,9 @@ Consequences:
   `/context` show how full the window is, and you decide when to `/clear`
   ([ADR 3](adr/0003-context-usage-and-window-discovery.md)). Tool output is capped at
   30,000 bytes per result, but the total isn't capped.
-- **Editing history changes what the model "remembers".** `/clear` is
-  `messages.truncate(1)`: it keeps the system prompt and drops everything
-  else, and the model has no other record. `repair_history` adds results the
+- **Editing history changes what the model "remembers".** `/clear`
+  drops everything and builds the system prompt again, reading the
+  `AGENTS.md` files afresh. The model has no other record. `repair_history` adds results the
   model never actually got. Rewriting broken arguments to `{}` changes the
   past.
 - **Not everything that streams in is kept.** Reasoning deltas are shown in
@@ -210,8 +211,9 @@ Consequences:
   only in the UI.
 - **The conversation is not saved to disk.** Quitting loses it. The only
   thing kept between sessions is the last model of each profile
-  (section 7). The system prompt, including the working directory, is built
-  once when the agent starts.
+  (section 7). The system prompt, including the `AGENTS.md` files, is built
+  when the agent starts and on `/clear`, so edits to those files don't reach
+  a conversation already under way.
 
 ## 4. How tools are plugged in
 

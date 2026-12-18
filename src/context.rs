@@ -189,7 +189,8 @@ pub struct Breakdown {
     pub tool_results: u64,
 }
 
-fn tokens(s: &str) -> u64 {
+/// Rough token count of a text.
+pub fn tokens(s: &str) -> u64 {
     (s.chars().count() as u64).div_ceil(4)
 }
 

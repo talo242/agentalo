@@ -2,6 +2,7 @@ mod agent;
 mod app;
 mod config;
 mod context;
+mod instructions;
 mod keychain;
 mod llm;
 mod oauth;
@@ -98,8 +99,9 @@ async fn main() -> Result<()> {
             "could not save the model: {e:#}"
         )));
     }
+    let cwd = std::env::current_dir().context("could not read the working directory")?;
     let telemetry = Telemetry::init();
-    tokio::spawn(Agent::new(client, event_tx, telemetry.clone(), store.clone()).run(cmd_rx));
+    tokio::spawn(Agent::new(client, event_tx, telemetry.clone(), store.clone(), cwd).run(cmd_rx));
 
     let mut app = App::new(config, &profile, cmd_tx, store);
     let mut terminal = ratatui::init();

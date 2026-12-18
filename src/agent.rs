@@ -3,6 +3,7 @@
 //! tools it asks for, send the results back, and repeat until it stops calling tools.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -15,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Profile;
 use crate::context::{Breakdown, Window, WindowFinder, estimate};
+use crate::instructions::{self, Instructions};
 use crate::llm::{Cancelled, Client, Message, Usage};
 use crate::state::Store;
 use crate::telemetry::{Outcome, Telemetry, Turn};
@@ -170,6 +172,9 @@ pub struct Agent {
     /// The (base URL, model) a probe found a window for. A probe records the key it
     /// started with, so a late one never vouches for a model switched to since.
     window_known: Arc<Mutex<Option<ProbeKey>>>,
+    /// Where agentalo was started; AGENTS.md files are looked up from here.
+    cwd: PathBuf,
+    instructions: Instructions,
 }
 
 impl Agent {
@@ -178,18 +183,40 @@ impl Agent {
         events: UnboundedSender<UiEvent>,
         telemetry: Telemetry,
         store: Store,
+        cwd: PathBuf,
     ) -> Self {
-        Self {
+        let mut agent = Self {
             client,
-            messages: vec![Message::System {
-                content: system_prompt(),
-            }],
+            messages: Vec::new(),
             events,
             telemetry,
             store,
             finder: WindowFinder::new(),
             reported: None,
             window_known: Arc::default(),
+            cwd,
+            instructions: Instructions::default(),
+        };
+        agent.reset();
+        agent
+    }
+
+    /// Start a new conversation, reading the AGENTS.md files again.
+    fn reset(&mut self) {
+        self.instructions = instructions::load(&self.cwd);
+        self.messages = vec![Message::System {
+            content: system_prompt(&self.cwd, &self.instructions),
+        }];
+        self.reported = None;
+    }
+
+    /// Tell the user which AGENTS.md files were loaded, and which could not be.
+    fn send_instructions(&self) {
+        if let Some(notice) = self.instructions.notice() {
+            self.send(UiEvent::Info(notice));
+        }
+        for problem in &self.instructions.problems {
+            self.send(UiEvent::Error(problem.clone()));
         }
     }
 
@@ -232,6 +259,7 @@ impl Agent {
         if let Some(event) = tracing_notice(&self.telemetry) {
             self.send(event);
         }
+        self.send_instructions();
         self.send_used();
         self.spawn_window_probe();
         while let Some(cmd) = commands.recv().await {
@@ -289,8 +317,8 @@ impl Agent {
                     self.reprobe_window();
                 }
                 Cmd::Clear => {
-                    self.messages.truncate(1);
-                    self.reported = None;
+                    self.reset();
+                    self.send_instructions();
                     self.send_used();
                 }
                 Cmd::Context => {
@@ -518,18 +546,21 @@ pub fn not_signed_in_notice(profile: &str) -> UiEvent {
     ))
 }
 
-fn system_prompt() -> String {
-    let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "unknown".into());
-    format!(
+fn system_prompt(cwd: &Path, instructions: &Instructions) -> String {
+    let mut prompt = format!(
         "You are agentalo, a coding assistant running in a terminal on {os}.\n\
          The working directory is {cwd}.\n\
          Use the tools to look at files and run commands instead of guessing. \
          Call one tool at a time and read its result before deciding what to do next. \
          When you are done, answer briefly in plain text.",
         os = std::env::consts::OS,
-    )
+        cwd = cwd.display(),
+    );
+    if let Some(section) = instructions.prompt() {
+        prompt += "\n\n";
+        prompt += &section;
+    }
+    prompt
 }
 
 #[cfg(test)]
@@ -598,23 +629,109 @@ mod tests {
         assert!(!needs_probe(&Some(probe_key(&b)), &b));
     }
 
-    fn agent() -> Agent {
-        let profile = Profile {
-            name: "t".into(),
-            base_url: "http://localhost:1/v1".into(),
-            model: "m".into(),
-            api_key_cmd: None,
-            api_key_env: None,
-            api_key_keychain: None,
-            context_window: None,
-        };
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        Agent::new(
-            Client::new(profile).unwrap(),
+    fn agent_in(cwd: &Path) -> (Agent, UnboundedReceiver<UiEvent>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = Agent::new(
+            Client::new(profile_for("m")).unwrap(),
             tx,
             Telemetry::disabled(),
             Store::at(std::env::temp_dir().join("agentalo-agent-test-state.toml")),
-        )
+            cwd.to_owned(),
+        );
+        (agent, rx)
+    }
+
+    fn agent() -> Agent {
+        agent_in(&repo("plain")).0
+    }
+
+    /// A fresh, empty repo.
+    fn repo(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "agentalo-agent-{test}-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        dir
+    }
+
+    /// The only message, which must be the system prompt.
+    fn only_system(a: &Agent) -> &str {
+        match a.messages.as_slice() {
+            [Message::System { content }] => content,
+            _ => panic!("expected exactly one system message"),
+        }
+    }
+
+    #[test]
+    fn system_prompt_includes_agents_md() {
+        let dir = repo("include");
+        std::fs::write(dir.join("AGENTS.md"), "use tabs").unwrap();
+        let (a, _rx) = agent_in(&dir);
+        assert!(only_system(&a).starts_with("You are agentalo"));
+        assert!(only_system(&a).ends_with("use tabs"));
+    }
+
+    #[test]
+    fn system_prompt_is_unchanged_without_agents_md() {
+        assert!(only_system(&agent()).ends_with("answer briefly in plain text."));
+    }
+
+    #[test]
+    fn reset_reloads_agents_md() {
+        let dir = repo("reload");
+        let file = dir.join("AGENTS.md");
+        std::fs::write(&file, "old-rule").unwrap();
+        let (mut a, mut rx) = agent_in(&dir);
+        a.messages.push(msg("user", 4));
+        a.reported = Some((9999, 2));
+
+        std::fs::write(&file, "new-rule").unwrap();
+        a.reset();
+        assert!(only_system(&a).contains("new-rule"));
+        assert!(!only_system(&a).contains("old-rule"));
+        assert!(a.used().1);
+
+        std::fs::remove_file(&file).unwrap();
+        a.reset();
+        assert!(!only_system(&a).contains("new-rule"));
+        a.send_instructions();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reports_loaded_files_and_problems() {
+        let dir = repo("report");
+        std::fs::write(dir.join("AGENTS.md"), "use tabs").unwrap();
+        std::fs::create_dir_all(dir.join("a/AGENTS.md")).unwrap();
+        let (a, mut rx) = agent_in(&dir.join("a"));
+        a.send_instructions();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::Info(m)) if m.starts_with("loaded AGENTS.md (")
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::Error(m)) if m.contains("could not read")
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn reports_agents_md_at_startup_and_on_clear() {
+        let dir = repo("run");
+        std::fs::write(dir.join("AGENTS.md"), "use tabs").unwrap();
+        let (a, mut rx) = agent_in(&dir);
+        let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Cmd::Clear).unwrap();
+        drop(tx);
+        a.run(commands).await;
+        let mut loaded = 0;
+        while let Ok(event) = rx.try_recv() {
+            loaded += matches!(event, UiEvent::Info(m) if m.starts_with("loaded ")) as u32;
+        }
+        assert_eq!(loaded, 2);
     }
 
     fn msg(role: &str, chars: usize) -> Message {
