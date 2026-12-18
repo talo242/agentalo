@@ -23,10 +23,11 @@ const MAX_PURPOSE_CHARS: usize = 200;
 /// Tells the model what to do when nobody answers. Silence is not permission, so
 /// it must not look for a way around the question.
 const UNANSWERED: &str = "The command was not run: the user did not answer the approval request \
-     in time and may be away. Do not ask for the same command again. Continue with a different \
-     approach that does not need approval, such as read_file or a simple read-only command. Do not \
-     try to get the same effect another way. If you can't continue without this command, stop and \
-     tell the user what you need to run and why.";
+     in time and may be away. Until their next message, do not run anything that needs approval, \
+     including variations of this command, unless the task itself can't be done without it. Skip \
+     optional checks, or do them with read_file or a simple read-only command. Do not try to get \
+     the same effect another way. If a request the task depends on goes unanswered, stop and tell \
+     the user what you need to run and why.";
 const READ_DEFAULT_LIMIT: usize = 400;
 const READ_MAX_LINE_CHARS: usize = 500;
 
@@ -535,7 +536,7 @@ mod tests {
             .unwrap();
         assert_eq!(output.approval.unwrap().answer, Answer::TimedOut);
         assert!(output.is_error);
-        assert!(output.text.contains("different approach"));
+        assert!(output.text.contains("including variations of this command"));
         assert!(!std::path::Path::new(&file).exists());
         // A late yes goes nowhere.
         let Some(UiEvent::Approval { reply, .. }) = rx.recv().await else {

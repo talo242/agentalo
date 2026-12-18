@@ -35,8 +35,9 @@ inside the directory it was started in.
   the `bash` tool). It is labelled as the model's words and never affects the
   decision, because a model can be wrong or misled.
 - Stop waiting for an answer after 2 minutes (`ask_timeout`, 0 to wait forever).
-  The command is not run, and the model is told to continue without it, not to
-  look for another way to the same effect, or to stop and say what it needs.
+  The command is not run. The model is told not to ask again, also not with a
+  variation, unless the task depends on it, and otherwise to stop and say what
+  it needs.
   For a second after that, the next prompt ignores `y`, which may have been
   meant for the old one.
 

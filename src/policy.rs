@@ -681,8 +681,18 @@ fn why_not_read_only_git(args: &[Word]) -> Option<String> {
                short shortstat show-stash since skip staged stat summary tags unified until \
                untracked-files word-diff",
     };
+    let ls_files = Flags {
+        short: "cdikmostuvz",
+        long: "cached deleted directory error-unmatch exclude-standard full-name ignored killed \
+               modified others stage unmerged",
+    };
     let subcommand = args.first().map_or("", |word| word.text.as_str());
-    if !matches!(subcommand, "status" | "log" | "diff" | "show") {
+    let flags = if subcommand == "ls-files" {
+        ls_files
+    } else {
+        flags
+    };
+    if !matches!(subcommand, "status" | "log" | "diff" | "show" | "ls-files") {
         let name = format!("git {subcommand}");
         return Some(format!(
             "{} is not a known read-only command",
@@ -774,6 +784,8 @@ mod tests {
                 "git diff HEAD~1 -- src",
                 "git diff main..feature",
                 "git show HEAD:src/main.rs",
+                "git ls-files --error-unmatch a.txt 2>&1",
+                "git status --short && git ls-files -o --exclude-standard",
                 "ls inner/..",
                 "cat /dev/null",
             ],
@@ -1002,6 +1014,10 @@ mod tests {
                 "git diff --no-index a.txt src",
                 "git show HEAD:../secret",
                 "git branch new",
+                "git ls-files -X a.txt",
+                "git ls-files --exclude-from=a.txt",
+                // Fine for ls-files only.
+                "git diff -o a.txt",
             ],
         );
     }
@@ -1018,6 +1034,7 @@ mod tests {
                 "cat '../outside/secret'",
                 "cat src/../../outside/secret",
                 "cat link/secret",
+                "git ls-files ../outside",
                 "ls link",
                 "ls link/..",
                 "touch dangling",
