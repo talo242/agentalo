@@ -94,7 +94,7 @@ impl Policy {
             }
         }
 
-        let changes_dir = script.commands.iter().any(|words| changes_dir(words));
+        let changes_dir = script.commands.iter().any(|words| self.changes_dir(words));
         // What the command runs comes first: it matters most to the user.
         let mut reasons: Vec<String> = script
             .commands
@@ -139,16 +139,39 @@ impl Policy {
 
     /// Why one simple command can't run by itself; `None` if it can.
     fn why_ask(&self, words: &[Word]) -> Option<String> {
-        if changes_dir(words) {
+        if self.changes_dir(words) {
             return Some(format!("{} changes the directory", quote(&words[0].text)));
         }
         if let Some(rule) = matching(&self.rules.ask, words) {
             return Some(format!("your policy asks for `{rule}`"));
         }
-        if matching(&self.rules.allow, words).is_some() {
+        // Only a number, but it could still name a file: `cat $?`.
+        if words[0].text != "echo" && words.iter().any(|word| word.status) {
+            return Some(variable_note("?"));
+        }
+        if is_cd(words) || matching(&self.rules.allow, words).is_some() {
             return None;
         }
         why_not_read_only(words)
+    }
+
+    /// Whether a command may leave the start folder for another one. Models
+    /// often begin with a `cd` to where they already are, which is fine.
+    fn changes_dir(&self, words: &[Word]) -> bool {
+        if !is_cd(words) {
+            return false;
+        }
+        let [cd, target] = words else {
+            return true;
+        };
+        // A bare name could be looked up in $CDPATH. With `..`, the shell and
+        // the kernel can disagree about where a path through a symlink leads.
+        let path = Path::new(&target.text);
+        let plain = (path.is_absolute() || path.starts_with("."))
+            && !path.components().any(|part| part == Component::ParentDir);
+        !(cd.text == "cd"
+            && plain
+            && resolve(&self.root, path, &mut 0).as_deref() == Some(self.root.as_path()))
     }
 
     /// Whether a tool may open `path`. The error is for the model.
@@ -252,6 +275,8 @@ struct Word {
     expands: bool,
     /// Part of it is in quotes.
     quoted: bool,
+    /// It contains `$?`, the exit code of the last command.
+    status: bool,
 }
 
 /// A command line split into simple commands, as far as we can tell.
@@ -285,6 +310,12 @@ impl Lexer {
     fn push_expanding(&mut self, c: char) {
         self.push(c);
         self.word.get_or_insert_default().expands = true;
+    }
+
+    fn push_status(&mut self) {
+        self.push('$');
+        self.push('?');
+        self.word.get_or_insert_default().status = true;
     }
 
     fn end_word(&mut self) {
@@ -390,9 +421,7 @@ fn lex(text: &str) -> Script {
                     match chars.next() {
                         Some('"') => break,
                         Some('\\') => {
-                            lx.unclear(
-                                "it uses a backslash, which changes how the next character is read",
-                            );
+                            // Before any other character it is an ordinary backslash.
                             if chars.next_if_eq(&'\n').is_none() {
                                 match chars.next_if(|c| matches!(c, '$' | '`' | '"' | '\\')) {
                                     Some(c) => lx.push(c),
@@ -400,6 +429,7 @@ fn lex(text: &str) -> Script {
                                 }
                             }
                         }
+                        Some('$') if chars.next_if_eq(&'?').is_some() => lx.push_status(),
                         Some(c @ ('$' | '`')) => {
                             if c == '`' || chars.peek() == Some(&'(') {
                                 lx.unclear("it runs a command inside another");
@@ -422,6 +452,7 @@ fn lex(text: &str) -> Script {
                     lx.push(c);
                 }
             }
+            '$' if chars.next_if_eq(&'?').is_some() => lx.push_status(),
             '$' => {
                 if chars.peek() != Some(&'(') {
                     lx.unclear(variable_note(&chars.clone().collect::<String>()));
@@ -485,7 +516,7 @@ fn variable_note(rest: &str) -> String {
     )
 }
 
-fn changes_dir(words: &[Word]) -> bool {
+fn is_cd(words: &[Word]) -> bool {
     matches!(words[0].text.as_str(), "cd" | "pushd" | "popd")
 }
 
@@ -859,6 +890,91 @@ mod tests {
     }
 
     #[test]
+    fn exit_codes_and_quoted_backslashes_run() {
+        let p = policy(rules(&["cargo test"], &[], &[]));
+        assert_all(
+            &p,
+            "allow",
+            &[
+                "ls; echo $?",
+                r#"grep -rniE "test|describe\(|it\(|assert" src/ | head -20; echo "---exit: $?""#,
+                r#"grep "a\"b\\c\$d\`e" a.txt"#,
+                // The escaped quote doesn't end the string: this prints `rm`.
+                r#"echo "\"; rm a.txt""#,
+            ],
+        );
+        assert_all(
+            &p,
+            "ask",
+            &[
+                "cat $?",
+                "cat \"$?\"",
+                "head -$? a.txt",
+                "cargo test $?",
+                "$?",
+                "echo $? > a.txt",
+                "echo $$",
+                "echo \"$?$X\"",
+                "echo ${?}",
+                // An escaped backslash doesn't escape the quote after it.
+                r#"echo "\\"; rm a.txt"#,
+                r#"echo "\\$(rm a.txt)""#,
+                r#"echo "a\"#,
+                r"cat \a.txt",
+            ],
+        );
+        // Escaped, so it isn't the home folder but a name in this one.
+        assert_all(&p, "allow", &[r#"cat "\$HOME/x""#]);
+        assert_all(&p, "deny", &[r#"cat "../outside/\(x""#]);
+    }
+
+    #[test]
+    fn cd_to_the_start_folder_runs() {
+        let p = policy(rules(&[], &[], &[]));
+        let root = p.root.display().to_string();
+        assert_all(
+            &p,
+            "allow",
+            &[
+                &format!("cd {root} && ls"),
+                &format!("cd '{root}/'; cat a.txt"),
+                "cd . && ls",
+                &format!(
+                    "cd {root} && grep -rniE 'test|spec' . 2>/dev/null | head -40; echo \"exit=$?\""
+                ),
+            ],
+        );
+        // Physically the start folder, but the shell ends up above it.
+        std::fs::create_dir_all(p.root.join("src/deep")).unwrap();
+        symlink("src/deep", p.root.join("deep")).unwrap();
+        assert_all(
+            &p,
+            "ask",
+            &[
+                "cd ./deep/../.. && cat outside/secret",
+                "cd src && ls",
+                "cd ./src && ls",
+                "cd",
+                "cd -",
+                "cd -P .",
+                "pushd .",
+                "cd $X && ls",
+                &format!("cd {root} && rm a.txt"),
+                &format!("cd {root}/src && ls"),
+            ],
+        );
+        assert_all(
+            &p,
+            "deny",
+            &[
+                &format!("cd {root} && cat ../outside/secret"),
+                &format!("cd {root}-2 && ls"),
+                &format!("cd {root}/link && ls"),
+            ],
+        );
+    }
+
+    #[test]
     fn harmful_flags_ask() {
         assert_all(
             &policy(Rules::default()),
@@ -1014,9 +1130,8 @@ mod tests {
                 "it uses `${X}`, whose value is only known when it runs",
             ),
             (
-                r#"grep -rniE "test|describe\(|it\(|assert" src/ | head -20; echo "---exit: $?""#,
-                "it uses a backslash, which changes how the next character is read; \
-                 it uses `$?`, whose value is only known when it runs",
+                "cat $?",
+                "it uses `$?`, whose value is only known when it runs",
             ),
             ("echo \"$(pwd)\"", "it runs a command inside another"),
             (

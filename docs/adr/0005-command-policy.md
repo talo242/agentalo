@@ -18,6 +18,9 @@ inside the directory it was started in.
   (`ls; rm x`). Split it with a small lexer that knows words, quotes and
   `| && || ;`, plus redirects to `/dev/null`, stdout and stderr. Everything
   else, such as other redirects, `$`, globs and escapes, asks.
+- Allow three things models write all the time: `cd` to the start directory,
+  `$?` in an `echo`, and backslashes in double quotes. A `cd` with `..` still
+  asks, because through a symlink the shell may not end up where it seems to.
 - Run only programs known to read, with flags known to be harmless. Unknown
   flags ask.
 - Refuse paths outside the start directory, following symlinks, in `bash` and

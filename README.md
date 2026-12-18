@@ -98,8 +98,9 @@ Before running a `bash` command, agentalo checks what it does:
 
 - **Runs:** simple read-only commands, such as `ls`, `cat`, `rg`, `find` and
   `git status`, alone or combined with `|`, `&&`, `||` and `;`.
-  `2>/dev/null` and `2>&1` are fine too.
-- **Asks:** everything else, including other redirects, `$`, unquoted
+  `2>/dev/null`, `2>&1`, `echo $?` and a `cd` to the folder you started
+  agentalo in are fine too.
+- **Asks:** everything else, including other redirects and `$`, unquoted
   wildcards and flags it doesn't know.
   You see what the model says the command does, and why agentalo didn't just
   run it. The first is the model's claim, so check it against the command.

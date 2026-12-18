@@ -93,7 +93,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "bash",
-                "description": "Run a shell command in the working directory and return its output and exit code. Simple read-only commands run right away; the user must approve the rest. Commands that name paths outside the working directory are refused. Do not run interactive programs.",
+                "description": "Run a shell command in the working directory and return its output. A non-zero exit code is reported automatically, so do not add `echo $?`. It already runs in the working directory, so do not start with `cd`. Simple read-only commands run right away; the user must approve the rest. Commands that name paths outside the working directory are refused. Do not run interactive programs.",
                 "parameters": {
                     "type": "object",
                     "properties": {
