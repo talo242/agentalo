@@ -98,8 +98,9 @@ Before running a `bash` command, agentalo checks what it does:
 
 - **Runs:** simple read-only commands, such as `ls`, `cat`, `rg`, `find` and
   `git status`, alone or combined with `|`, `&&`, `||` and `;`.
-- **Asks:** everything else, including redirects, `$`, unquoted wildcards and
-  flags it doesn't know.
+  `2>/dev/null` and `2>&1` are fine too.
+- **Asks:** everything else, including other redirects, `$`, unquoted
+  wildcards and flags it doesn't know.
 - **Refuses:** commands that name a path outside the directory you started
   agentalo in. `read_file` has the same limit. To work elsewhere, start
   agentalo there.

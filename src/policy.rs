@@ -212,6 +212,8 @@ struct Word {
     text: String,
     /// The shell may expand `~` or `$` in it.
     expands: bool,
+    /// Part of it is in quotes.
+    quoted: bool,
 }
 
 /// A command line split into simple commands, as far as we can tell.
@@ -263,7 +265,7 @@ impl Lexer {
 }
 
 /// Splits a command line into words the way `sh` would. Anything beyond plain
-/// words, quotes and `| && || ;` marks the script as opaque; what can still be
+/// words, quotes, `| && || ;` and harmless redirects marks the script as opaque; what can still be
 /// read is kept, so it can be checked against deny rules and the boundary.
 fn lex(text: &str) -> Script {
     let mut lx = Lexer::default();
@@ -292,16 +294,20 @@ fn lex(text: &str) -> Script {
                 }
             }
             '<' | '>' => {
-                lx.script.opaque = true;
-                // The 2 in `2>file` is not an argument.
-                if lx
-                    .word
-                    .as_ref()
-                    .is_some_and(|w| w.text.chars().all(|c| c.is_ascii_digit()))
-                {
+                // The 2 in `2>file` is not an argument. Longer numbers may be.
+                if lx.word.as_ref().is_some_and(|w| {
+                    !w.quoted && w.text.len() == 1 && w.text.as_bytes()[0].is_ascii_digit()
+                }) {
                     lx.word = None;
                 }
                 lx.end_word();
+                if c == '>'
+                    && let Some(len) = harmless_redirect(&chars.clone().collect::<String>())
+                {
+                    chars.nth(len - 1);
+                    continue;
+                }
+                lx.script.opaque = true;
                 if c == '<' && chars.peek() == Some(&'<') {
                     heredoc = true;
                 }
@@ -320,7 +326,7 @@ fn lex(text: &str) -> Script {
                 while chars.next_if(|c| *c != '\n').is_some() {}
             }
             '\'' => {
-                lx.word.get_or_insert_default();
+                lx.word.get_or_insert_default().quoted = true;
                 loop {
                     match chars.next() {
                         Some('\'') => break,
@@ -333,7 +339,7 @@ fn lex(text: &str) -> Script {
                 }
             }
             '"' => {
-                lx.word.get_or_insert_default();
+                lx.word.get_or_insert_default().quoted = true;
                 loop {
                     match chars.next() {
                         Some('"') => break,
@@ -392,6 +398,22 @@ fn lex(text: &str) -> Script {
     }
     lx.end_command();
     lx.script
+}
+
+/// The length of what follows a `>` if it only discards output or sends it to
+/// stdout or stderr: `/dev/null`, `&1`, `&2`.
+fn harmless_redirect(rest: &str) -> Option<usize> {
+    let after = if let Some(after) = ["&1", "&2"].iter().find_map(|fd| rest.strip_prefix(fd)) {
+        after
+    } else {
+        rest.strip_prefix('>')
+            .unwrap_or(rest)
+            .trim_start_matches([' ', '\t'])
+            .strip_prefix("/dev/null")?
+    };
+    // It has to end there: `>/dev/null/../x` and `>&1x` are other files.
+    let ends = after.is_empty() || after.starts_with([' ', '\t', '\n', ';', '|', '&']);
+    ends.then_some(rest.len() - after.len())
 }
 
 /// Skips what can stand before a command's name: `if`, `!`, `VAR=value`.
@@ -658,8 +680,15 @@ mod tests {
                 "echo $X",
                 "echo x > a.txt",
                 "echo x >> a.txt",
-                "ls 2>&1",
                 "ls &> a.txt",
+                "ls >& a.txt",
+                "ls 2>&1x",
+                "ls 2>&-",
+                "ls >>a.txt 2>/dev/null",
+                "ls 2>/dev/null >a.txt",
+                "ls 2>/dev/null; rm a.txt",
+                "ls 2>&1 & rm a.txt",
+                "rm a.txt 2>/dev/null",
                 "cat < a.txt",
                 "(ls)",
                 "{ ls; }",
@@ -672,6 +701,41 @@ mod tests {
                 "echo \"open",
                 "ls # note",
                 "ls ~root",
+            ],
+        );
+    }
+
+    #[test]
+    fn harmless_redirects_run() {
+        let p = policy(Rules::default());
+        assert_all(
+            &p,
+            "allow",
+            &[
+                "ls 2>/dev/null",
+                "ls 2> /dev/null",
+                "ls >>/dev/null",
+                "ls src >/dev/null 2>&1",
+                "ls 2>&1 | head",
+                "ls 2>&1|head",
+                "echo x >&2",
+                "cat a.txt 2>/dev/null || echo no",
+            ],
+        );
+        // Only an unquoted single digit is a file descriptor, not an argument.
+        symlink("../outside/secret", p.root.join("2")).unwrap();
+        symlink("../outside/secret", p.root.join("99")).unwrap();
+        assert_all(
+            &p,
+            "deny",
+            &[
+                "cat 2 >/dev/null",
+                "cat '2'>/dev/null",
+                "cat 99>/dev/null",
+                "cat ../outside/secret 2>/dev/null",
+                "ls >/dev/nullx",
+                "ls >/dev/null$X",
+                "ls >/dev/null/../../etc/hosts",
             ],
         );
     }

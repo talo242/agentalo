@@ -16,7 +16,8 @@ inside the directory it was started in.
   the strictest part of a compound command decides.
 - Commands run as `sh -c`, so matching on how one starts is not enough
   (`ls; rm x`). Split it with a small lexer that knows words, quotes and
-  `| && || ;`. Everything else, such as redirects, `$`, globs and escapes, asks.
+  `| && || ;`, plus redirects to `/dev/null`, stdout and stderr. Everything
+  else, such as other redirects, `$`, globs and escapes, asks.
 - Run only programs known to read, with flags known to be harmless. Unknown
   flags ask.
 - Refuse paths outside the start directory, following symlinks, in `bash` and
@@ -40,7 +41,7 @@ inside the directory it was started in.
 
 - The boundary covers what the command text shows. A script, `make` or
   `cargo test` can still reach outside once approved or allowed.
-- Some harmless commands still ask, for example `ls *.rs` and `ls 2>/dev/null`.
+- Some harmless commands still ask, for example `ls *.rs`.
 - Files inside the directory, such as `.env`, can be read without asking.
 - `git log`, `git diff` and `git show` can show files from the whole repository,
   also when agentalo was started in a subfolder. They also follow the
