@@ -719,19 +719,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_agents_md_at_startup_and_on_clear() {
+    async fn clear_command_resets_and_reloads_agents_md() {
         let dir = repo("run");
-        std::fs::write(dir.join("AGENTS.md"), "use tabs").unwrap();
-        let (a, mut rx) = agent_in(&dir);
+        let file = dir.join("AGENTS.md");
+        std::fs::write(&file, "use tabs").unwrap();
+        let (mut a, mut rx) = agent_in(&dir);
+        a.messages.push(msg("user", 4));
+        a.reported = Some((9999, 2));
+        std::fs::write(&file, "x".repeat(40)).unwrap();
+
         let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
         tx.send(Cmd::Clear).unwrap();
         drop(tx);
         a.run(commands).await;
-        let mut loaded = 0;
+
+        let (mut loaded, mut used) = (Vec::new(), Vec::new());
         while let Ok(event) = rx.try_recv() {
-            loaded += matches!(event, UiEvent::Info(m) if m.starts_with("loaded ")) as u32;
+            match event {
+                UiEvent::Info(m) if m.starts_with("loaded ") => loaded.push(m),
+                UiEvent::ContextUsed { tokens, estimated } => used.push((tokens, estimated)),
+                _ => {}
+            }
         }
-        assert_eq!(loaded, 2);
+        assert_eq!(
+            loaded,
+            [
+                "loaded AGENTS.md (~2 tokens)",
+                "loaded AGENTS.md (~10 tokens)"
+            ]
+        );
+        assert_eq!(used.len(), 2);
+        assert_eq!(used[0], (9999, false));
+        assert!(used[1].0 < 9999 && used[1].1);
     }
 
     fn msg(role: &str, chars: usize) -> Message {

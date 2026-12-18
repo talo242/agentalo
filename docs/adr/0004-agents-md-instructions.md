@@ -37,8 +37,8 @@ support for that convention, not a feature set of our own.
 - Nested files below the working directory are not loaded. Start agentalo in
   that folder to use them.
 - Files are never cut off, and every request carries them. A long one takes a
-  real share of a small local model's window; the size shown at load is the
-  only warning.
+  real share of a small local model's window. The size shown at load, the
+  status-line gauge and the nearly-full notice make that visible.
 - Edits reach the model only after `/clear` or a restart.
 - Text from the repository goes into the system prompt. In an untrusted repo
   that is a prompt-injection path: `bash` still needs approval, but
