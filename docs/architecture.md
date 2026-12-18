@@ -41,7 +41,7 @@ flowchart LR
     App -- "Cmd: User, SetModel, SetProfile, Login, Clear, Context" --> Agent
     Agent -- "UiEvent: deltas, ToolCall, ToolResult, Approval, Usage, ContextWindow, ContextUsed, ContextReport, TurnDone" --> App
     LLM -- "AssistantDelta / ReasoningDelta" --> App
-    Tools -- "Approval { oneshot reply }" --> App
+    Tools -- "Approval { purpose, reason, oneshot reply }" --> App
     LLM <-->|HTTPS + SSE| Provider[(OpenRouter / ...)]
     Tel -.->|OTLP over HTTP, batched| Langfuse[(Langfuse)]
     Store -.-> File[(state.toml)]
@@ -55,7 +55,8 @@ model (section 7). Neither can stop a turn or stop agentalo from starting.
 - The UI loop (`app::run`) waits on keyboard events, agent events and a
   spinner tick at the same time, and redraws after each one.
 - Approval is a request with a reply: when the policy says ask, `bash`
-  sends a `UiEvent::Approval` carrying a `oneshot::Sender<bool>` and waits.
+  sends a `UiEvent::Approval` with what the model says the command does, the reason
+  for asking and a `oneshot::Sender<bool>`, and waits.
   Pressing `y` or `n` in the UI sends the answer back over that oneshot.
 - Each user message comes with a `CancellationToken`. Esc or Ctrl-C in the UI
   cancels it, and every await in the turn (HTTP request, stream read,
@@ -93,7 +94,7 @@ sequenceDiagram
                 A-->>App: ToolCall { name, summary }
                 A->>T: execute(name, args)
                 opt bash, when the policy says ask
-                    T-->>App: Approval { reply }
+                    T-->>App: Approval { purpose, reason, reply }
                     U->>App: y / n
                     App-->>T: reply.send(bool)
                 end

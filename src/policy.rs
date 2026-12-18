@@ -4,6 +4,7 @@
 //! It judges the text of the command, so it can't see what a script or a build
 //! does once it runs. When in doubt it asks. See docs/adr/0005-command-policy.md.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -26,7 +27,7 @@ impl Rules {
     pub fn validate(&self) -> Result<()> {
         for rule in self.allow.iter().chain(&self.ask).chain(&self.deny) {
             let script = lex(rule);
-            if script.opaque || script.commands.len() != 1 {
+            if !script.unclear.is_empty() || script.commands.len() != 1 {
                 bail!(
                     "policy rule {rule:?} must be the plain leading words of one command, like \"cargo test\""
                 );
@@ -39,7 +40,8 @@ impl Rules {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
     Allow,
-    Ask,
+    /// The user decides, with the reasons to show them.
+    Ask(String),
     /// Refused, with the reason to give the model.
     Deny(String),
 }
@@ -80,11 +82,17 @@ impl Policy {
             }
         }
 
-        let changes_dir = script
+        let changes_dir = script.commands.iter().any(|words| changes_dir(words));
+        // What the command runs comes first: it matters most to the user.
+        let mut reasons: Vec<String> = script
             .commands
             .iter()
-            .any(|words| matches!(words[0].text.as_str(), "cd" | "pushd" | "popd"));
-        let mut ask = script.opaque || script.commands.is_empty() || changes_dir;
+            .filter_map(|words| self.why_ask(words))
+            .collect();
+        if script.commands.is_empty() {
+            reasons.push("there is no command to check".into());
+        }
+        reasons.extend(script.unclear.iter().cloned());
         let args = script.commands.iter().flat_map(|words| {
             // A program given by absolute path, like /usr/bin/env, only asks.
             let skip = usize::from(words[0].text.starts_with('/'));
@@ -94,23 +102,41 @@ impl Policy {
             for path in self.paths_in(word) {
                 match self.place(&path) {
                     Place::Inside => {}
-                    Place::OutsideMissing => ask = true,
+                    Place::OutsideMissing => reasons.push(format!(
+                        "{} looks like a path outside the working directory",
+                        quote(&word.text)
+                    )),
                     // Relative to a folder we don't track, so it may be inside.
-                    Place::Outside if changes_dir && path.is_relative() => ask = true,
+                    Place::Outside if changes_dir && path.is_relative() => reasons.push(format!(
+                        "{} may be outside the working directory after the change of directory",
+                        quote(&word.text)
+                    )),
                     Place::Outside => return Decision::Deny(self.outside(&word.text)),
                 }
             }
         }
 
-        let allowed = |words: &Vec<Word>| {
-            matching(&self.rules.ask, words).is_none()
-                && (matching(&self.rules.allow, words).is_some() || is_read_only(words))
-        };
-        if !ask && script.commands.iter().all(allowed) {
+        let mut seen = HashSet::new();
+        reasons.retain(|reason| seen.insert(reason.clone()));
+        if reasons.is_empty() {
             Decision::Allow
         } else {
-            Decision::Ask
+            Decision::Ask(reasons.join("; "))
         }
+    }
+
+    /// Why one simple command can't run by itself; `None` if it can.
+    fn why_ask(&self, words: &[Word]) -> Option<String> {
+        if changes_dir(words) {
+            return Some(format!("{} changes the directory", quote(&words[0].text)));
+        }
+        if let Some(rule) = matching(&self.rules.ask, words) {
+            return Some(format!("your policy asks for `{rule}`"));
+        }
+        if matching(&self.rules.allow, words).is_some() {
+            return None;
+        }
+        why_not_read_only(words)
     }
 
     /// Whether a tool may open `path`. The error is for the model.
@@ -223,8 +249,8 @@ struct Script {
     commands: Vec<Vec<Word>>,
     /// Files named by redirects.
     targets: Vec<Word>,
-    /// Uses syntax we don't analyse, so it must not run without asking.
-    opaque: bool,
+    /// The syntax we don't analyse. If there is any, it must not run without asking.
+    unclear: Vec<String>,
 }
 
 #[derive(Default)]
@@ -236,6 +262,10 @@ struct Lexer {
 }
 
 impl Lexer {
+    fn unclear(&mut self, note: impl Into<String>) {
+        self.script.unclear.push(note.into());
+    }
+
     fn push(&mut self, c: char) {
         self.word.get_or_insert_default().text.push(c);
     }
@@ -265,7 +295,7 @@ impl Lexer {
 }
 
 /// Splits a command line into words the way `sh` would. Anything beyond plain
-/// words, quotes, `| && || ;` and harmless redirects marks the script as opaque; what can still be
+/// words, quotes, `| && || ;` and harmless redirects is noted as unclear; what can still be
 /// read is kept, so it can be checked against deny rules and the boundary.
 fn lex(text: &str) -> Script {
     let mut lx = Lexer::default();
@@ -286,11 +316,11 @@ fn lex(text: &str) -> Script {
                 lx.end_command();
                 chars.next_if_eq(&'|');
             }
-            '&' if chars.peek() == Some(&'>') => lx.script.opaque = true,
+            '&' if chars.peek() == Some(&'>') => {}
             '&' => {
                 lx.end_command();
                 if chars.next_if_eq(&'&').is_none() {
-                    lx.script.opaque = true;
+                    lx.unclear("it runs something in the background");
                 }
             }
             '<' | '>' => {
@@ -307,7 +337,11 @@ fn lex(text: &str) -> Script {
                     chars.nth(len - 1);
                     continue;
                 }
-                lx.script.opaque = true;
+                lx.unclear(if c == '>' {
+                    "it redirects output to a file"
+                } else {
+                    "it redirects input"
+                });
                 if c == '<' && chars.peek() == Some(&'<') {
                     heredoc = true;
                 }
@@ -318,11 +352,11 @@ fn lex(text: &str) -> Script {
                 lx.redirect = true;
             }
             '(' | ')' | '`' => {
-                lx.script.opaque = true;
+                lx.unclear("it runs a command inside another");
                 lx.end_command();
             }
             '#' if lx.word.is_none() => {
-                lx.script.opaque = true;
+                lx.unclear("it has a comment");
                 while chars.next_if(|c| *c != '\n').is_some() {}
             }
             '\'' => {
@@ -332,7 +366,7 @@ fn lex(text: &str) -> Script {
                         Some('\'') => break,
                         Some(c) => lx.push(c),
                         None => {
-                            lx.script.opaque = true;
+                            lx.unclear("it has an unclosed quote");
                             break;
                         }
                     }
@@ -344,7 +378,9 @@ fn lex(text: &str) -> Script {
                     match chars.next() {
                         Some('"') => break,
                         Some('\\') => {
-                            lx.script.opaque = true;
+                            lx.unclear(
+                                "it uses a backslash, which changes how the next character is read",
+                            );
                             if chars.next_if_eq(&'\n').is_none() {
                                 match chars.next_if(|c| matches!(c, '$' | '`' | '"' | '\\')) {
                                     Some(c) => lx.push(c),
@@ -353,25 +389,31 @@ fn lex(text: &str) -> Script {
                             }
                         }
                         Some(c @ ('$' | '`')) => {
-                            lx.script.opaque = true;
+                            if c == '`' || chars.peek() == Some(&'(') {
+                                lx.unclear("it runs a command inside another");
+                            } else {
+                                lx.unclear(variable_note(&chars.clone().collect::<String>()));
+                            }
                             lx.push_expanding(c);
                         }
                         Some(c) => lx.push(c),
                         None => {
-                            lx.script.opaque = true;
+                            lx.unclear("it has an unclosed quote");
                             break;
                         }
                     }
                 }
             }
             '\\' => {
-                lx.script.opaque = true;
+                lx.unclear("it uses a backslash, which changes how the next character is read");
                 if let Some(c) = chars.next().filter(|c| *c != '\n') {
                     lx.push(c);
                 }
             }
             '$' => {
-                lx.script.opaque = true;
+                if chars.peek() != Some(&'(') {
+                    lx.unclear(variable_note(&chars.clone().collect::<String>()));
+                }
                 lx.push_expanding(c);
             }
             '~' => {
@@ -381,16 +423,16 @@ fn lex(text: &str) -> Script {
                         .peek()
                         .is_some_and(|c| !matches!(c, '/' | ' ' | '\t' | '\n' | ';' | '|' | '&'))
                 {
-                    lx.script.opaque = true;
+                    lx.unclear("it names another user's home folder");
                 }
                 lx.push_expanding(c);
             }
             '*' | '?' | '[' | '{' => {
-                lx.script.opaque = true;
+                lx.unclear("it has an unquoted wildcard or brace, which the shell replaces with names not shown here");
                 lx.push(c);
             }
             c if c.is_control() || c.is_whitespace() => {
-                lx.script.opaque = true;
+                lx.unclear("it has an unusual character");
                 lx.push(c);
             }
             c => lx.push(c),
@@ -414,6 +456,44 @@ fn harmless_redirect(rest: &str) -> Option<usize> {
     // It has to end there: `>/dev/null/../x` and `>&1x` are other files.
     let ends = after.is_empty() || after.starts_with([' ', '\t', '\n', ';', '|', '&']);
     ends.then_some(rest.len() - after.len())
+}
+
+/// `rest` is what follows the `$`.
+fn variable_note(rest: &str) -> String {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let len = match rest.chars().next() {
+        Some('{') => rest.find('}').map_or(rest.len(), |end| end + 1),
+        Some(c) if is_name(c) => rest.find(|c| !is_name(c)).unwrap_or(rest.len()),
+        Some(c) if "?!#@*$-".contains(c) => 1,
+        _ => 0,
+    };
+    format!(
+        "it uses {}, whose value is only known when it runs",
+        quote(&format!("${}", &rest[..len]))
+    )
+}
+
+fn changes_dir(words: &[Word]) -> bool {
+    matches!(words[0].text.as_str(), "cd" | "pushd" | "popd")
+}
+
+/// Part of the command, for a reason shown to the user.
+fn quote(text: &str) -> String {
+    format!("`{}`", one_line(text, 40))
+}
+
+/// Text the model wrote, cut to one line of at most `max` characters, so it
+/// can't push the rest of a message out of sight or imitate it.
+pub fn one_line(text: &str, max: usize) -> String {
+    let mut shown: String = text
+        .chars()
+        .take(max)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if text.chars().count() > max {
+        shown.push('…');
+    }
+    shown
 }
 
 /// Skips what can stand before a command's name: `if`, `!`, `VAR=value`.
@@ -453,19 +533,21 @@ struct Flags {
 }
 
 impl Flags {
-    fn allow(&self, args: &[Word]) -> bool {
+    /// The first flag that isn't known to be harmless.
+    fn unknown<'a>(&self, args: &'a [Word]) -> Option<&'a str> {
         args.iter()
             .map(|word| word.text.as_str())
             .take_while(|arg| *arg != "--")
-            .all(|arg| {
-                if let Some(long) = arg.strip_prefix("--") {
+            .find(|arg| {
+                let known = if let Some(long) = arg.strip_prefix("--") {
                     let name = long.split('=').next().unwrap_or(long);
                     self.long.split_whitespace().any(|known| known == name)
                 } else if let Some(short) = arg.strip_prefix('-') {
                     short.chars().all(|c| self.short.contains(c))
                 } else {
                     true
-                }
+                };
+                !known
             })
     }
 }
@@ -473,33 +555,37 @@ impl Flags {
 const FIND: &str = "-name -iname -path -ipath -regex -iregex -type -size -empty -newer -mtime -mmin \
      -maxdepth -mindepth -depth -prune -print -print0 -not -and -or -a -o";
 
-/// Whether this is a command we know only reads.
-fn is_read_only(words: &[Word]) -> bool {
-    let [program, args @ ..] = words else {
-        return false;
-    };
-    let flags = match program.text.as_str() {
-        "echo" => return true,
+/// Why this isn't a command we know only reads; `None` if it is one.
+fn why_not_read_only(words: &[Word]) -> Option<String> {
+    let (program, args) = words.split_first()?;
+    let name = program.text.as_str();
+    let unknown = match name {
+        "echo" => None,
         "pwd" => Flags {
             short: "LP",
             long: "",
-        },
+        }
+        .unknown(args),
         "ls" => Flags {
             short: "1AaBCcdFfGghiklmnopqRrSsTtuxe@",
             long: "all almost-all color human-readable recursive reverse",
-        },
+        }
+        .unknown(args),
         "cat" => Flags {
             short: "AbeEnstTuv",
             long: "number",
-        },
+        }
+        .unknown(args),
         "head" | "tail" => Flags {
             short: "0123456789ncqv",
             long: "lines bytes quiet verbose",
-        },
+        }
+        .unknown(args),
         "wc" => Flags {
             short: "clmwL",
             long: "bytes chars lines words max-line-length",
-        },
+        }
+        .unknown(args),
         "grep" => Flags {
             short: "0123456789ABCEFGHLPabcehilmnoqrsvwxyzZ",
             long: "include exclude exclude-dir color colour ignore-case line-number recursive count \
@@ -507,7 +593,8 @@ fn is_read_only(words: &[Word]) -> bool {
                    word-regexp line-regexp fixed-strings extended-regexp perl-regexp \
                    only-matching invert-match max-count regexp text no-messages null \
                    with-filename no-filename",
-        },
+        }
+        .unknown(args),
         "rg" => Flags {
             short: "0123456789ABCFHINPSTUVcegilmnopqrstuvwx.",
             long: "after-context before-context context case-sensitive color column count \
@@ -517,24 +604,30 @@ fn is_read_only(words: &[Word]) -> bool {
                    no-heading no-ignore no-line-number no-messages null only-matching pcre2 \
                    pretty quiet regexp replace smart-case sort sortr stats trim type type-list \
                    type-not unrestricted vimgrep with-filename word-regexp line-regexp",
-        },
-        "find" => {
-            return args.iter().all(|word| match word.text.strip_prefix('-') {
-                Some(rest) if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) => true,
-                Some(_) => FIND.split_whitespace().any(|known| known == word.text),
-                None => true,
-            });
         }
-        "git" => return is_read_only_git(args),
-        _ => return false,
+        .unknown(args),
+        "find" => args
+            .iter()
+            .map(|word| word.text.as_str())
+            .find(|arg| match arg.strip_prefix('-') {
+                Some(rest) if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) => false,
+                Some(_) => !FIND.split_whitespace().any(|known| known == *arg),
+                None => false,
+            }),
+        "git" => return why_not_read_only_git(args),
+        _ => return Some(format!("{} is not a known read-only command", quote(name))),
     };
-    flags.allow(args)
+    unknown.map(|flag| unknown_flag(name, flag))
 }
 
-fn is_read_only_git(args: &[Word]) -> bool {
-    let [subcommand, args @ ..] = args else {
-        return false;
-    };
+fn unknown_flag(program: &str, flag: &str) -> String {
+    format!(
+        "{} is not known to be harmless for `{program}`",
+        quote(flag)
+    )
+}
+
+fn why_not_read_only_git(args: &[Word]) -> Option<String> {
     let flags = Flags {
         short: "0123456789BCGMSUabinpqsuwz",
         long: "abbrev-commit after ahead-behind all author before branch branches cached color \
@@ -545,14 +638,26 @@ fn is_read_only_git(args: &[Word]) -> bool {
                short shortstat show-stash since skip staged stat summary tags unified until \
                untracked-files word-diff",
     };
-    matches!(
-        subcommand.text.as_str(),
-        "status" | "log" | "diff" | "show"
-    ) && flags.allow(args)
-        // `HEAD:../file` reads a file of the repository above the start folder.
-        && !args
-            .iter()
-            .any(|word| word.text.contains(':') && word.text.contains(".."))
+    let subcommand = args.first().map_or("", |word| word.text.as_str());
+    if !matches!(subcommand, "status" | "log" | "diff" | "show") {
+        let name = format!("git {subcommand}");
+        return Some(format!(
+            "{} is not a known read-only command",
+            quote(name.trim_end())
+        ));
+    }
+    if let Some(flag) = flags.unknown(args) {
+        return Some(unknown_flag(&format!("git {subcommand}"), flag));
+    }
+    // `HEAD:../file` reads a file of the repository above the start folder.
+    args.iter()
+        .find(|word| word.text.contains(':') && word.text.contains(".."))
+        .map(|word| {
+            format!(
+                "{} may name a file outside the working directory",
+                quote(&word.text)
+            )
+        })
 }
 
 #[cfg(test)]
@@ -597,7 +702,7 @@ mod tests {
         for command in commands {
             let got = match policy.check(command) {
                 Decision::Allow => "allow",
-                Decision::Ask => "ask",
+                Decision::Ask(_) => "ask",
                 Decision::Deny(_) => "deny",
             };
             assert_eq!(got, expected, "{command:?}");
@@ -861,6 +966,69 @@ mod tests {
                 "cargo test ../outside",
             ],
         );
+    }
+
+    #[test]
+    fn asking_says_why() {
+        let p = policy(rules(&["cargo test"], &["git show"], &[]));
+        for (command, reason) in [
+            ("", "there is no command to check"),
+            ("rm a.txt", "`rm` is not a known read-only command"),
+            ("git push", "`git push` is not a known read-only command"),
+            ("git", "`git` is not a known read-only command"),
+            (
+                "find . -delete",
+                "`-delete` is not known to be harmless for `find`",
+            ),
+            (
+                "git diff --output=x",
+                "`--output=x` is not known to be harmless for `git diff`",
+            ),
+            ("git show HEAD", "your policy asks for `git show`"),
+            ("cd src", "`cd` changes the directory"),
+            ("cargo test > a.txt", "it redirects output to a file"),
+            ("ls &> a.txt", "it redirects output to a file"),
+            (
+                "ls *.rs *.txt",
+                "it has an unquoted wildcard or brace, which the shell replaces with names not shown here",
+            ),
+            (
+                "echo $X/a",
+                "it uses `$X`, whose value is only known when it runs",
+            ),
+            (
+                "echo \"${X}\"",
+                "it uses `${X}`, whose value is only known when it runs",
+            ),
+            (
+                r#"grep -rniE "test|describe\(|it\(|assert" src/ | head -20; echo "---exit: $?""#,
+                "it uses a backslash, which changes how the next character is read; \
+                 it uses `$?`, whose value is only known when it runs",
+            ),
+            ("echo \"$(pwd)\"", "it runs a command inside another"),
+            (
+                "rg /agentalo-no-such/users",
+                "`/agentalo-no-such/users` looks like a path outside the working directory",
+            ),
+            // Every reason is given, what it runs first, and each only once.
+            (
+                "ls $(rm a.txt; rm b) > c",
+                "`rm` is not a known read-only command; it runs a command inside another; \
+                 it redirects output to a file",
+            ),
+        ] {
+            assert_eq!(
+                p.check(command),
+                Decision::Ask(reason.into()),
+                "{command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reasons_quote_the_command_on_one_short_line() {
+        assert_eq!(quote("a\nb"), "`a b`");
+        assert_eq!(quote(&"x".repeat(50)), format!("`{}…`", "x".repeat(40)));
     }
 
     #[test]

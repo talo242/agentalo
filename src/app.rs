@@ -261,7 +261,18 @@ impl App {
             UiEvent::ToolResult { text, is_error } => {
                 self.entries.push(Entry::ToolResult { text, is_error })
             }
-            UiEvent::Approval { reply } => self.approval = Some(reply),
+            UiEvent::Approval {
+                purpose,
+                reason,
+                reply,
+            } => {
+                self.info(match purpose {
+                    Some(purpose) => format!("the model says: {purpose}"),
+                    None => "the model didn't say what this does".into(),
+                });
+                self.info(format!("needs your OK because: {reason}"));
+                self.approval = Some(reply);
+            }
             UiEvent::Usage(usage) => {
                 self.prompt_tokens += usage.prompt_tokens;
                 self.completion_tokens += usage.completion_tokens;
@@ -623,6 +634,25 @@ mod tests {
             tokens,
             estimated: false,
         }
+    }
+
+    #[test]
+    fn approval_shows_the_reason() {
+        let (mut app, _rx) = app();
+        let (reply, _answer) = oneshot::channel();
+        app.on_agent_event(UiEvent::Approval {
+            purpose: Some("Deletes a.txt".into()),
+            reason: "`rm` is not a known read-only command".into(),
+            reply,
+        });
+        assert!(app.approval.is_some());
+        assert_eq!(
+            infos(&app)[1..],
+            [
+                "the model says: Deletes a.txt",
+                "needs your OK because: `rm` is not a known read-only command"
+            ]
+        );
     }
 
     #[test]

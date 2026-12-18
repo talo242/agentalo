@@ -101,6 +101,8 @@ Before running a `bash` command, agentalo checks what it does:
   `2>/dev/null` and `2>&1` are fine too.
 - **Asks:** everything else, including other redirects, `$`, unquoted
   wildcards and flags it doesn't know.
+  You see what the model says the command does, and why agentalo didn't just
+  run it. The first is the model's claim, so check it against the command.
 - **Refuses:** commands that name a path outside the directory you started
   agentalo in. `read_file` has the same limit. To work elsewhere, start
   agentalo there.

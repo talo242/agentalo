@@ -26,7 +26,11 @@ inside the directory it was started in.
 - Users add `allow`, `ask` and `deny` rules under `[policy]`, matched on leading
   words. `./agentalo.toml` can't set them, because it may come with a cloned
   repository.
-- Give the model the reason for a refusal, so it can try something else.
+- Give the model the reason for a refusal, so it can try something else. Show
+  the user every reason for asking, starting with what the command runs.
+- When asking, also show what the model says the command does (`description` in
+  the `bash` tool). It is labelled as the model's words and never affects the
+  decision, because a model can be wrong or misled.
 
 ## Alternatives rejected
 

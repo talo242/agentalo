@@ -131,6 +131,10 @@ pub enum UiEvent {
     },
     /// A bash command is waiting for the user's yes or no.
     Approval {
+        /// What the model says it does. A claim, not something agentalo checked.
+        purpose: Option<String>,
+        /// Why the policy didn't just run it.
+        reason: String,
         reply: oneshot::Sender<bool>,
     },
     Usage(Usage),

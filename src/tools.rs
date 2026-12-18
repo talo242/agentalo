@@ -13,11 +13,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::UiEvent;
 use crate::llm::Cancelled;
-use crate::policy::{Decision, Policy};
+use crate::policy::{Decision, Policy, one_line};
 
 /// The most output one tool result can send back to the model.
 const MAX_OUTPUT_BYTES: usize = 30_000;
 const BASH_TIMEOUT: Duration = Duration::from_secs(120);
+/// The most of the model's own description to show when asking.
+const MAX_PURPOSE_CHARS: usize = 200;
 const READ_DEFAULT_LIMIT: usize = 400;
 const READ_MAX_LINE_CHARS: usize = 500;
 
@@ -81,9 +83,10 @@ pub fn definitions() -> Value {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "description": "The command to run with sh -c." }
+                        "command": { "type": "string", "description": "The command to run with sh -c." },
+                        "description": { "type": "string", "description": "What the command does and why you need it, in one short plain sentence for someone who doesn't read shell. Mention anything it changes or deletes." }
                     },
-                    "required": ["command"]
+                    "required": ["command", "description"]
                 }
             }
         }
@@ -181,19 +184,28 @@ async fn bash(
         ));
     };
 
-    match policy.check(command) {
+    let reason = match policy.check(command) {
         Decision::Allow => return run_command(command, cancel).await,
         Decision::Deny(reason) => {
             return Ok(ToolOutput::error(format!(
                 "error: the command was not run: {reason}"
             )));
         }
-        Decision::Ask => {}
-    }
+        Decision::Ask(reason) => reason,
+    };
 
+    // Small models may leave it out; the command can still be judged without it.
+    let purpose = args["description"]
+        .as_str()
+        .map(|text| one_line(text.trim(), MAX_PURPOSE_CHARS))
+        .filter(|text| !text.is_empty());
     let asked = SystemTime::now();
     let (reply_tx, reply_rx) = oneshot::channel();
-    let _ = events.send(UiEvent::Approval { reply: reply_tx });
+    let _ = events.send(UiEvent::Approval {
+        purpose,
+        reason,
+        reply: reply_tx,
+    });
     let approved = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(Cancelled.into()),
@@ -339,7 +351,7 @@ mod tests {
         let (tx, mut rx) = unbounded_channel();
         tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
-                if let UiEvent::Approval { reply } = event {
+                if let UiEvent::Approval { reply, .. } = event {
                     let _ = reply.send(answer);
                 }
             }
@@ -396,7 +408,7 @@ mod tests {
         let (tx, mut rx) = unbounded_channel();
         tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
-                if let UiEvent::Approval { reply } = event {
+                if let UiEvent::Approval { reply, .. } = event {
                     let _ = reply.send(true);
                 }
             }
@@ -442,5 +454,35 @@ mod tests {
         let outside = read_file(&json!({ "path": "/etc/hosts" }), &policy()).await;
         assert!(outside.is_error);
         assert!(outside.text.contains("outside the working directory"));
+    }
+
+    #[tokio::test]
+    async fn asking_passes_on_the_description_and_the_reason() {
+        for (description, expected) in [
+            (json!("Creates\na file"), Some("Creates a file")),
+            (json!(" "), None),
+            (Value::Null, None),
+        ] {
+            let (tx, mut rx) = unbounded_channel();
+            let args = json!({ "command": "true", "description": description });
+            let seen = tokio::spawn(async move {
+                let Some(UiEvent::Approval {
+                    purpose,
+                    reason,
+                    reply,
+                }) = rx.recv().await
+                else {
+                    panic!("expected an approval request");
+                };
+                let _ = reply.send(false);
+                (purpose, reason)
+            });
+            bash(&args, &policy(), &tx, &CancellationToken::new())
+                .await
+                .unwrap();
+            let (purpose, reason) = seen.await.unwrap();
+            assert_eq!(purpose.as_deref(), expected);
+            assert_eq!(reason, "`true` is not a known read-only command");
+        }
     }
 }
