@@ -1,6 +1,6 @@
 //! The TUI: a scrolling transcript, an input box and a status line.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -46,6 +46,29 @@ enum Entry {
     Error(String),
 }
 
+/// After a prompt expires, how long the next one ignores `y`: it may have been
+/// meant for the one that just went away.
+const LATE_ANSWER: Duration = Duration::from_secs(1);
+
+/// A command waiting for the user's yes or no.
+struct Pending {
+    reply: oneshot::Sender<bool>,
+    expires: Option<Instant>,
+}
+
+impl Pending {
+    fn title(&self) -> String {
+        let left = self.expires.map(|at| {
+            let secs = at.saturating_duration_since(Instant::now()).as_secs();
+            format!("· {}:{:02} left ", secs / 60, secs % 60)
+        });
+        format!(
+            " Run this command? y = yes · n = no {}",
+            left.unwrap_or_default()
+        )
+    }
+}
+
 pub struct App {
     config: Config,
     /// Remembered models, shown by `/profile`.
@@ -55,7 +78,9 @@ pub struct App {
     input: String,
     busy: bool,
     cancel: Option<CancellationToken>,
-    approval: Option<oneshot::Sender<bool>>,
+    approval: Option<Pending>,
+    /// When the last approval expired unanswered.
+    expired_at: Option<Instant>,
     profile: String,
     model: String,
     prompt_tokens: u64,
@@ -89,6 +114,7 @@ impl App {
             busy: false,
             cancel: None,
             approval: None,
+            expired_at: None,
             profile: profile.name.clone(),
             model: profile.model.clone(),
             prompt_tokens: 0,
@@ -130,15 +156,16 @@ impl App {
             return;
         }
 
-        if let Some(reply) = self.approval.take() {
+        if let Some(pending) = self.approval.take() {
+            let late = self.expired_at.is_some_and(|at| at.elapsed() < LATE_ANSWER);
             match key.code {
-                KeyCode::Char('y' | 'Y') => {
-                    let _ = reply.send(true);
+                KeyCode::Char('y' | 'Y') if !late => {
+                    let _ = pending.reply.send(true);
                 }
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                    let _ = reply.send(false);
+                    let _ = pending.reply.send(false);
                 }
-                _ => self.approval = Some(reply),
+                _ => self.approval = Some(pending),
             }
             return;
         }
@@ -264,6 +291,7 @@ impl App {
             UiEvent::Approval {
                 purpose,
                 reason,
+                expires,
                 reply,
             } => {
                 self.info(match purpose {
@@ -271,7 +299,14 @@ impl App {
                     None => "the model didn't say what this does".into(),
                 });
                 self.info(format!("needs your OK because: {reason}"));
-                self.approval = Some(reply);
+                self.approval = Some(Pending { reply, expires });
+            }
+            UiEvent::ApprovalExpired => {
+                self.approval = None;
+                self.expired_at = Some(Instant::now());
+                self.info(
+                    "no answer in time: not run, and the model was told to try something else",
+                );
             }
             UiEvent::Usage(usage) => {
                 self.prompt_tokens += usage.prompt_tokens;
@@ -424,11 +459,8 @@ impl App {
         frame.render_widget(transcript.scroll((top, 0)), transcript_area);
 
         // Input box. Its title says what Enter (or y/n) will do.
-        let (title, color) = if self.approval.is_some() {
-            (
-                " Run this command? y = yes · n = no ".to_owned(),
-                Color::Yellow,
-            )
+        let (title, color) = if let Some(pending) = &self.approval {
+            (pending.title(), Color::Yellow)
         } else if self.busy {
             (" Working… Esc to cancel ".to_owned(), Color::DarkGray)
         } else {
@@ -643,6 +675,7 @@ mod tests {
         app.on_agent_event(UiEvent::Approval {
             purpose: Some("Deletes a.txt".into()),
             reason: "`rm` is not a known read-only command".into(),
+            expires: None,
             reply,
         });
         assert!(app.approval.is_some());
@@ -653,6 +686,43 @@ mod tests {
                 "needs your OK because: `rm` is not a known read-only command"
             ]
         );
+    }
+
+    fn ask(app: &mut App) -> oneshot::Receiver<bool> {
+        let (reply, answer) = oneshot::channel();
+        app.on_agent_event(UiEvent::Approval {
+            purpose: None,
+            reason: "r".into(),
+            expires: Some(Instant::now() + Duration::from_secs(90)),
+            reply,
+        });
+        answer
+    }
+
+    #[test]
+    fn prompt_counts_down() {
+        let (mut app, _rx) = app();
+        let _answer = ask(&mut app);
+        let title = app.approval.as_ref().unwrap().title();
+        assert!(title.contains("1:29 left"), "{title}");
+    }
+
+    #[test]
+    fn late_yes_does_not_approve_the_next_command() {
+        let (mut app, _rx) = app();
+        let yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        let _first = ask(&mut app);
+        app.on_agent_event(UiEvent::ApprovalExpired);
+        assert!(app.approval.is_none());
+
+        let mut second = ask(&mut app);
+        app.on_key(yes);
+        assert!(app.approval.is_some());
+        assert!(second.try_recv().is_err());
+
+        app.expired_at = Some(Instant::now() - LATE_ANSWER);
+        app.on_key(yes);
+        assert_eq!(second.try_recv(), Ok(true));
     }
 
     #[test]

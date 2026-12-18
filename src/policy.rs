@@ -6,12 +6,15 @@
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 /// How many dangling symlinks to follow before giving up on a path.
 const MAX_LINKS: usize = 40;
+/// How long to wait for the user to approve a command, unless configured.
+const ASK_TIMEOUT_SECS: u64 = 120;
 
 /// The user's own rules: the leading words of a command, e.g. `cargo test`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -20,6 +23,9 @@ pub struct Rules {
     pub allow: Vec<String>,
     pub ask: Vec<String>,
     pub deny: Vec<String>,
+    /// Seconds to wait for an answer before telling the model to try something
+    /// else. 0 waits forever.
+    pub ask_timeout: Option<u64>,
 }
 
 impl Rules {
@@ -70,6 +76,12 @@ impl Policy {
             home: std::env::var_os("HOME").map(PathBuf::from),
             rules,
         })
+    }
+
+    /// How long to wait for the user's answer; `None` waits forever.
+    pub fn ask_timeout(&self) -> Option<Duration> {
+        let secs = self.rules.ask_timeout.unwrap_or(ASK_TIMEOUT_SECS);
+        (secs > 0).then(|| Duration::from_secs(secs))
     }
 
     /// Whether a shell command may run. The strictest part decides.
@@ -671,6 +683,7 @@ mod tests {
             allow: own(allow),
             ask: own(ask),
             deny: own(deny),
+            ask_timeout: None,
         }
     }
 
@@ -1059,6 +1072,20 @@ mod tests {
         ] {
             assert!(p.check_path(path).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn ask_timeout_has_a_default_and_can_be_turned_off() {
+        let timeout = |ask_timeout| {
+            policy(Rules {
+                ask_timeout,
+                ..Rules::default()
+            })
+            .ask_timeout()
+        };
+        assert_eq!(timeout(None), Some(Duration::from_secs(120)));
+        assert_eq!(timeout(Some(30)), Some(Duration::from_secs(30)));
+        assert_eq!(timeout(Some(0)), None);
     }
 
     #[test]

@@ -41,7 +41,7 @@ flowchart LR
     App -- "Cmd: User, SetModel, SetProfile, Login, Clear, Context" --> Agent
     Agent -- "UiEvent: deltas, ToolCall, ToolResult, Approval, Usage, ContextWindow, ContextUsed, ContextReport, TurnDone" --> App
     LLM -- "AssistantDelta / ReasoningDelta" --> App
-    Tools -- "Approval { purpose, reason, oneshot reply }" --> App
+    Tools -- "Approval { purpose, reason, expires, oneshot reply }, ApprovalExpired" --> App
     LLM <-->|HTTPS + SSE| Provider[(OpenRouter / ...)]
     Tel -.->|OTLP over HTTP, batched| Langfuse[(Langfuse)]
     Store -.-> File[(state.toml)]
@@ -57,7 +57,9 @@ model (section 7). Neither can stop a turn or stop agentalo from starting.
 - Approval is a request with a reply: when the policy says ask, `bash`
   sends a `UiEvent::Approval` with what the model says the command does, the reason
   for asking and a `oneshot::Sender<bool>`, and waits.
-  Pressing `y` or `n` in the UI sends the answer back over that oneshot.
+  Pressing `y` or `n` in the UI sends the answer back over that oneshot. With no
+  answer in time, `bash` sends `ApprovalExpired` and gives the model an error
+  that says to try something else.
 - Each user message comes with a `CancellationToken`. Esc or Ctrl-C in the UI
   cancels it, and every await in the turn (HTTP request, stream read,
   approval, running command) watches it.
@@ -291,7 +293,7 @@ flowchart TD
     Session --> T2["trace: turn ..."]
     T1 --> G1["generation: step 1<br/>model, full request, reply, tokens, cost"]
     T1 --> B["tool: bash<br/>arguments, result"]
-    B --> AP["approval<br/>approved / declined, time waited"]
+    B --> AP["approval<br/>approved / declined / timed out, time waited"]
     T1 --> G2["generation: step 2"]
 ```
 
@@ -309,8 +311,8 @@ flowchart TD
   a closure, so a disabled trace never serializes the history.
 - **Outcomes map to levels.** A finished turn is `DEFAULT`, a cancelled turn
   or one stopped after 25 steps is `WARNING`, and an error is `ERROR`. A
-  declined bash command is `WARNING` on its tool span: your choice, not a
-  failure.
+  declined or unanswered bash command is `WARNING` on its tool span, since
+  that is up to you and not a failure.
 - **The approval wait is its own span**, so a `bash` span that took 30
   seconds shows how much of that was you deciding and how much was the
   command.

@@ -115,7 +115,12 @@ leading words of a command; `deny` wins over `ask`, and `ask` over `allow`:
 allow = ["cargo test", "cargo check"]
 ask = ["git show"]
 deny = ["git push", "rm -rf"]
+ask_timeout = 120 # seconds; 0 waits forever
 ```
+
+If you don't answer within `ask_timeout` (2 minutes by default), the command is
+not run and the model is told to try something that doesn't need approval, or
+to stop and say what it needs.
 
 `[policy]` in `./agentalo.toml` is ignored, so a repository can't approve its
 own commands.

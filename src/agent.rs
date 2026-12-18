@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -135,8 +136,12 @@ pub enum UiEvent {
         purpose: Option<String>,
         /// Why the policy didn't just run it.
         reason: String,
+        /// When agentalo stops waiting for the answer, if ever.
+        expires: Option<Instant>,
         reply: oneshot::Sender<bool>,
     },
+    /// Nobody answered the pending approval in time.
+    ApprovalExpired,
     Usage(Usage),
     /// The window found for `model` under `profile`; stale ones are ignored by the UI.
     ContextWindow {

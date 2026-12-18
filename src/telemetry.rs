@@ -18,7 +18,7 @@ use rand::RngCore;
 use serde_json::{Value, json};
 
 use crate::llm::AssistantTurn;
-use crate::tools::{Approval, ToolOutput};
+use crate::tools::{Answer, Approval, ToolOutput};
 
 const DEFAULT_HOST: &str = "http://localhost:3000";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -326,12 +326,17 @@ impl ToolSpan {
         if let Some(approval) = &output.approval {
             approval_span(&inner, &cx, approval);
         }
-        if output.approval.is_some_and(|a| !a.approved) {
-            // The user's choice, not a failure.
+        let not_approved = match output.approval.map(|a| a.answer) {
+            Some(Answer::Declined) => Some("declined by the user"),
+            Some(Answer::TimedOut) => Some("not answered in time"),
+            Some(Answer::Approved) | None => None,
+        };
+        if let Some(message) = not_approved {
+            // Up to the user, not a failure.
             span.set_attribute(KeyValue::new("langfuse.observation.level", "WARNING"));
             span.set_attribute(KeyValue::new(
                 "langfuse.observation.status_message",
-                "declined by the user",
+                message,
             ));
         } else if output.is_error {
             span.set_attribute(KeyValue::new("langfuse.observation.level", "ERROR"));
@@ -344,10 +349,10 @@ impl ToolSpan {
 /// The time spent waiting for the user, under the tool span, so the tool's
 /// own run time is the rest.
 fn approval_span(inner: &Inner, parent: &Context, approval: &Approval) {
-    let answer = if approval.approved {
-        "approved"
-    } else {
-        "declined"
+    let answer = match approval.answer {
+        Answer::Approved => "approved",
+        Answer::Declined => "declined",
+        Answer::TimedOut => "timed out",
     };
     let mut span = inner
         .builder("approval".into(), "span")
@@ -577,11 +582,11 @@ mod tests {
         assert_eq!(attr(tool, "langfuse.observation.level").unwrap(), "ERROR");
     }
 
-    fn approved(answer: bool, asked: SystemTime, answered: SystemTime) -> Approval {
+    fn approval(answer: Answer, asked: SystemTime, answered: SystemTime) -> Approval {
         Approval {
             asked,
             answered,
-            approved: answer,
+            answer,
         }
     }
 
@@ -593,7 +598,7 @@ mod tests {
         let asked = SystemTime::now();
         let answered = asked + Duration::from_secs(40);
         let mut output = ok("o");
-        output.approval = Some(approved(true, asked, answered));
+        output.approval = Some(approval(Answer::Approved, asked, answered));
         span.finish(&output);
         turn.finish(Outcome::Done);
 
@@ -615,29 +620,34 @@ mod tests {
     }
 
     #[test]
-    fn declined_tool_is_a_warning_not_an_error() {
-        let (exporter, t) = setup();
-        let turn = t.turn("x");
-        let span = turn.tool("bash", "{}");
-        let now = SystemTime::now();
-        let mut output = ToolOutput::error("The user declined to run this command.");
-        output.approval = Some(approved(false, now, now));
-        span.finish(&output);
-        turn.finish(Outcome::Done);
+    fn unapproved_tool_is_a_warning_not_an_error() {
+        for (answer, message, recorded) in [
+            (Answer::Declined, "declined by the user", "declined"),
+            (Answer::TimedOut, "not answered in time", "timed out"),
+        ] {
+            let (exporter, t) = setup();
+            let turn = t.turn("x");
+            let span = turn.tool("bash", "{}");
+            let now = SystemTime::now();
+            let mut output = ToolOutput::error("not run");
+            output.approval = Some(approval(answer, now, now));
+            span.finish(&output);
+            turn.finish(Outcome::Done);
 
-        let spans = exporter.get_finished_spans().unwrap();
-        let tool = spans.iter().find(|s| s.name == "bash").unwrap();
-        assert_eq!(attr(tool, "langfuse.observation.level").unwrap(), "WARNING");
-        assert_eq!(
-            attr(tool, "langfuse.observation.status_message").unwrap(),
-            "declined by the user"
-        );
-        assert_eq!(tool.status, Status::Unset);
-        let approval = spans.iter().find(|s| s.name == "approval").unwrap();
-        assert_eq!(
-            attr(approval, "langfuse.observation.output").unwrap(),
-            "declined"
-        );
+            let spans = exporter.get_finished_spans().unwrap();
+            let tool = spans.iter().find(|s| s.name == "bash").unwrap();
+            assert_eq!(attr(tool, "langfuse.observation.level").unwrap(), "WARNING");
+            assert_eq!(
+                attr(tool, "langfuse.observation.status_message").unwrap(),
+                message
+            );
+            assert_eq!(tool.status, Status::Unset);
+            let approval = spans.iter().find(|s| s.name == "approval").unwrap();
+            assert_eq!(
+                attr(approval, "langfuse.observation.output").unwrap(),
+                recorded
+            );
+        }
     }
 
     #[test]

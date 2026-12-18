@@ -353,8 +353,11 @@ mod tests {
 
     #[test]
     fn policy_is_read_and_checked() {
-        let c = Config::load_from_str("[policy]\nallow = [\"cargo test\"]\n").unwrap();
-        assert_eq!(c.policy.unwrap().allow, ["cargo test"]);
+        let c = Config::load_from_str("[policy]\nallow = [\"cargo test\"]\nask_timeout = 30\n")
+            .unwrap();
+        let policy = c.policy.unwrap();
+        assert_eq!(policy.allow, ["cargo test"]);
+        assert_eq!(policy.ask_timeout, Some(30));
         // A typo must not silently drop a rule.
         assert!(Config::load_from_str("[policy]\ndenny = [\"rm\"]\n").is_err());
         assert!(Config::load_from_str("[policy]\ndeny = [\"rm *\"]\n").is_err());

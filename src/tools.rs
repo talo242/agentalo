@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::process::Stdio;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -20,6 +20,13 @@ const MAX_OUTPUT_BYTES: usize = 30_000;
 const BASH_TIMEOUT: Duration = Duration::from_secs(120);
 /// The most of the model's own description to show when asking.
 const MAX_PURPOSE_CHARS: usize = 200;
+/// Tells the model what to do when nobody answers. Silence is not permission, so
+/// it must not look for a way around the question.
+const UNANSWERED: &str = "The command was not run: the user did not answer the approval request \
+     in time and may be away. Do not ask for the same command again. Continue with a different \
+     approach that does not need approval, such as read_file or a simple read-only command. Do not \
+     try to get the same effect another way. If you can't continue without this command, stop and \
+     tell the user what you need to run and why.";
 const READ_DEFAULT_LIMIT: usize = 400;
 const READ_MAX_LINE_CHARS: usize = 500;
 
@@ -30,13 +37,20 @@ pub struct ToolOutput {
     pub approval: Option<Approval>,
 }
 
-/// When the user was asked to approve a tool call, when they answered, and
-/// what they said.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Answer {
+    Approved,
+    Declined,
+    /// Nobody answered in time.
+    TimedOut,
+}
+
+/// When the user was asked to approve a tool call, when the wait ended, and how.
 #[derive(Clone, Copy, Debug)]
 pub struct Approval {
     pub asked: SystemTime,
     pub answered: SystemTime,
-    pub approved: bool,
+    pub answer: Answer,
 }
 
 impl ToolOutput {
@@ -199,27 +213,42 @@ async fn bash(
         .as_str()
         .map(|text| one_line(text.trim(), MAX_PURPOSE_CHARS))
         .filter(|text| !text.is_empty());
+    let timeout = policy.ask_timeout();
     let asked = SystemTime::now();
     let (reply_tx, reply_rx) = oneshot::channel();
     let _ = events.send(UiEvent::Approval {
         purpose,
         reason,
+        expires: timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
         reply: reply_tx,
     });
-    let approved = tokio::select! {
+    let expired = async {
+        match timeout {
+            Some(timeout) => tokio::time::sleep(timeout).await,
+            None => std::future::pending().await,
+        }
+    };
+    let answer = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(Cancelled.into()),
-        reply = reply_rx => reply.unwrap_or(false),
+        reply = reply_rx => match reply {
+            Ok(true) => Answer::Approved,
+            _ => Answer::Declined,
+        },
+        _ = expired => Answer::TimedOut,
     };
     let approval = Some(Approval {
         asked,
         answered: SystemTime::now(),
-        approved,
+        answer,
     });
-    let mut output = if approved {
-        run_command(command, cancel).await?
-    } else {
-        ToolOutput::error("The user declined to run this command.")
+    let mut output = match answer {
+        Answer::Approved => run_command(command, cancel).await?,
+        Answer::Declined => ToolOutput::error("The user declined to run this command."),
+        Answer::TimedOut => {
+            let _ = events.send(UiEvent::ApprovalExpired);
+            ToolOutput::error(UNANSWERED)
+        }
     };
     output.approval = approval;
     Ok(output)
@@ -367,7 +396,7 @@ mod tests {
             .await
             .unwrap();
         let approval = output.approval.expect("approval recorded");
-        assert!(approval.approved);
+        assert_eq!(approval.answer, Answer::Approved);
         assert!(before <= approval.asked);
         assert!(approval.asked <= approval.answered);
         assert!(!output.is_error);
@@ -384,7 +413,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!output.approval.expect("approval recorded").approved);
+        assert_eq!(
+            output.approval.expect("approval recorded").answer,
+            Answer::Declined
+        );
         assert!(output.is_error);
     }
 
@@ -469,11 +501,13 @@ mod tests {
                 let Some(UiEvent::Approval {
                     purpose,
                     reason,
+                    expires,
                     reply,
                 }) = rx.recv().await
                 else {
                     panic!("expected an approval request");
                 };
+                assert!(expires.is_some());
                 let _ = reply.send(false);
                 (purpose, reason)
             });
@@ -484,5 +518,30 @@ mod tests {
             assert_eq!(purpose.as_deref(), expected);
             assert_eq!(reason, "`true` is not a known read-only command");
         }
+    }
+
+    #[tokio::test]
+    async fn unanswered_command_is_not_run_and_the_model_is_told() {
+        let rules = Rules {
+            ask_timeout: Some(1),
+            ..Rules::default()
+        };
+        let policy = Policy::new(&std::env::current_dir().unwrap(), rules).unwrap();
+        let file = format!("target/unanswered-{}", rand::random::<u64>());
+        let args = json!({ "command": format!("touch {file}") });
+        let (tx, mut rx) = unbounded_channel();
+        let output = bash(&args, &policy, &tx, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(output.approval.unwrap().answer, Answer::TimedOut);
+        assert!(output.is_error);
+        assert!(output.text.contains("different approach"));
+        assert!(!std::path::Path::new(&file).exists());
+        // A late yes goes nowhere.
+        let Some(UiEvent::Approval { reply, .. }) = rx.recv().await else {
+            panic!("expected an approval request");
+        };
+        assert!(reply.send(true).is_err());
+        assert!(matches!(rx.recv().await, Some(UiEvent::ApprovalExpired)));
     }
 }
