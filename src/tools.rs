@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::UiEvent;
 use crate::llm::Cancelled;
+use crate::policy::{Decision, Policy};
 
 /// The most output one tool result can send back to the model.
 const MAX_OUTPUT_BYTES: usize = 30_000;
@@ -60,7 +61,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a UTF-8 text file. Returns numbered lines. Use offset and limit to page through long files.",
+                "description": "Read a UTF-8 text file in the working directory. Returns numbered lines. Use offset and limit to page through long files.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -76,7 +77,7 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "bash",
-                "description": "Run a shell command in the working directory and return its output and exit code. The user must approve every command. Do not run interactive programs.",
+                "description": "Run a shell command in the working directory and return its output and exit code. Simple read-only commands run right away; the user must approve the rest. Commands that name paths outside the working directory are refused. Do not run interactive programs.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -109,22 +110,26 @@ pub fn summarize(name: &str, args: &Value) -> String {
 pub async fn execute(
     name: &str,
     args: &Value,
+    policy: &Policy,
     events: &UnboundedSender<UiEvent>,
     cancel: &CancellationToken,
 ) -> Result<ToolOutput> {
     match name {
-        "read_file" => Ok(read_file(args).await),
-        "bash" => bash(args, events, cancel).await,
+        "read_file" => Ok(read_file(args, policy).await),
+        "bash" => bash(args, policy, events, cancel).await,
         other => Ok(ToolOutput::error(format!(
             "error: unknown tool '{other}'. Available tools: read_file, bash"
         ))),
     }
 }
 
-async fn read_file(args: &Value) -> ToolOutput {
+async fn read_file(args: &Value, policy: &Policy) -> ToolOutput {
     let Some(path) = args["path"].as_str() else {
         return ToolOutput::error("error: missing required string argument 'path'");
     };
+    if let Err(reason) = policy.check_path(path) {
+        return ToolOutput::error(format!("error: {reason}"));
+    }
     let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
     let limit = args["limit"]
         .as_u64()
@@ -166,6 +171,7 @@ async fn read_file(args: &Value) -> ToolOutput {
 
 async fn bash(
     args: &Value,
+    policy: &Policy,
     events: &UnboundedSender<UiEvent>,
     cancel: &CancellationToken,
 ) -> Result<ToolOutput> {
@@ -175,7 +181,16 @@ async fn bash(
         ));
     };
 
-    // Ask the user before running anything.
+    match policy.check(command) {
+        Decision::Allow => return run_command(command, cancel).await,
+        Decision::Deny(reason) => {
+            return Ok(ToolOutput::error(format!(
+                "error: the command was not run: {reason}"
+            )));
+        }
+        Decision::Ask => {}
+    }
+
     let asked = SystemTime::now();
     let (reply_tx, reply_rx) = oneshot::channel();
     let _ = events.send(UiEvent::Approval { reply: reply_tx });
@@ -297,6 +312,7 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::Rules;
     use tokio::sync::mpsc::unbounded_channel;
 
     #[test]
@@ -312,6 +328,10 @@ mod tests {
         for name in ["PATH", "HOME", "LANG", "TERM"] {
             assert!(!is_secret_var(name), "{name}");
         }
+    }
+
+    fn policy() -> Policy {
+        Policy::new(&std::env::current_dir().unwrap(), Rules::default()).unwrap()
     }
 
     /// Answers every approval request with `answer`.
@@ -331,7 +351,7 @@ mod tests {
     async fn bash_records_approval() {
         let args = json!({ "command": "true" });
         let before = SystemTime::now();
-        let output = bash(&args, &approver(true), &CancellationToken::new())
+        let output = bash(&args, &policy(), &approver(true), &CancellationToken::new())
             .await
             .unwrap();
         let approval = output.approval.expect("approval recorded");
@@ -344,18 +364,28 @@ mod tests {
     #[tokio::test]
     async fn bash_records_declined_approval() {
         let args = json!({ "command": "true" });
-        let output = bash(&args, &approver(false), &CancellationToken::new())
-            .await
-            .unwrap();
+        let output = bash(
+            &args,
+            &policy(),
+            &approver(false),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(!output.approval.expect("approval recorded").approved);
         assert!(output.is_error);
     }
 
     #[tokio::test]
     async fn bash_without_command_asks_nothing() {
-        let output = bash(&json!({}), &approver(true), &CancellationToken::new())
-            .await
-            .unwrap();
+        let output = bash(
+            &json!({}),
+            &policy(),
+            &approver(true),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert!(output.approval.is_none());
     }
 
@@ -372,8 +402,45 @@ mod tests {
             }
         });
         let args = json!({ "command": "env" });
-        let output = bash(&args, &tx, &CancellationToken::new()).await.unwrap();
+        let output = bash(&args, &policy(), &tx, &CancellationToken::new())
+            .await
+            .unwrap();
         assert!(output.text.contains("PATH="));
         assert!(!output.text.contains("sk-should-not-leak"));
+    }
+
+    #[tokio::test]
+    async fn bash_runs_safe_commands_without_asking() {
+        let args = json!({ "command": "echo hi" });
+        let output = bash(
+            &args,
+            &policy(),
+            &approver(false),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.text.trim(), "hi");
+        assert!(output.approval.is_none());
+    }
+
+    #[tokio::test]
+    async fn bash_refuses_paths_outside_without_asking() {
+        let args = json!({ "command": "ls .." });
+        let output = bash(&args, &policy(), &approver(true), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(output.is_error);
+        assert!(output.text.contains("outside the working directory"));
+        assert!(output.approval.is_none());
+    }
+
+    #[tokio::test]
+    async fn read_file_stays_in_the_working_directory() {
+        let inside = read_file(&json!({ "path": "Cargo.toml" }), &policy()).await;
+        assert!(!inside.is_error);
+        let outside = read_file(&json!({ "path": "/etc/hosts" }), &policy()).await;
+        assert!(outside.is_error);
+        assert!(outside.text.contains("outside the working directory"));
     }
 }

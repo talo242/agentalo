@@ -5,12 +5,14 @@
 //! of `$AGENTALO_CONFIG`, `./agentalo.toml` and `~/.config/agentalo/config.toml`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+
+use crate::policy::Rules;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Profile {
@@ -138,6 +140,12 @@ pub struct Config {
     pub default_profile: String,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
+    /// Which commands run, ask or are refused. Never taken from `./agentalo.toml`.
+    #[serde(default)]
+    pub policy: Option<Rules>,
+    /// Things to tell the user at startup.
+    #[serde(skip)]
+    pub notices: Vec<String>,
 }
 
 fn default_profile() -> String {
@@ -161,7 +169,34 @@ fn builtin_profiles() -> [(&'static str, Profile); 1] {
 
 impl Config {
     pub fn load() -> Result<Self> {
-        match config_path() {
+        Self::load_from(
+            std::env::var_os("AGENTALO_CONFIG").map(PathBuf::from),
+            Path::new("agentalo.toml"),
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".config/agentalo/config.toml")),
+        )
+    }
+
+    /// Uses the first of `explicit`, `local` and `user`. `local` may come with a
+    /// cloned repository, so it can't set the policy: that stays the user's.
+    fn load_from(explicit: Option<PathBuf>, local: &Path, user: Option<PathBuf>) -> Result<Self> {
+        if explicit.is_some() || !local.exists() {
+            return Self::load_file(explicit.or(user));
+        }
+        let mut config = Self::load_file(Some(local.to_owned()))?;
+        if config.policy.is_some() {
+            config.notices.push(format!(
+                "ignored [policy] in {}: set it in ~/.config/agentalo/config.toml",
+                local.display()
+            ));
+        }
+        config.policy = Self::load_file(user)?.policy;
+        Ok(config)
+    }
+
+    /// The defaults if there is no such file.
+    fn load_file(path: Option<PathBuf>) -> Result<Self> {
+        match path {
             Some(path) if path.exists() => {
                 let text = std::fs::read_to_string(&path)
                     .with_context(|| format!("could not read {}", path.display()))?;
@@ -175,6 +210,9 @@ impl Config {
     /// Parse config text, add the built-in profiles and set profile names.
     pub fn load_from_str(text: &str) -> Result<Self> {
         let mut config: Config = toml::from_str(text)?;
+        if let Some(rules) = &config.policy {
+            rules.validate()?;
+        }
         for (name, profile) in builtin_profiles() {
             config.profiles.entry(name.to_owned()).or_insert(profile);
         }
@@ -190,18 +228,6 @@ impl Config {
             format!("unknown profile '{name}' (available: {})", names.join(", "))
         })
     }
-}
-
-/// The first of: `$AGENTALO_CONFIG`, `./agentalo.toml`, `~/.config/agentalo/config.toml`.
-fn config_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("AGENTALO_CONFIG") {
-        return Some(path.into());
-    }
-    let local = PathBuf::from("agentalo.toml");
-    if local.exists() {
-        return Some(local);
-    }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/agentalo/config.toml"))
 }
 
 #[cfg(test)]
@@ -323,5 +349,52 @@ mod tests {
         let c = Config::load_from_str("").unwrap();
         assert_eq!(c.default_profile, "openrouter");
         assert_eq!(c.profiles.keys().collect::<Vec<_>>(), ["openrouter"]);
+    }
+
+    #[test]
+    fn policy_is_read_and_checked() {
+        let c = Config::load_from_str("[policy]\nallow = [\"cargo test\"]\n").unwrap();
+        assert_eq!(c.policy.unwrap().allow, ["cargo test"]);
+        // A typo must not silently drop a rule.
+        assert!(Config::load_from_str("[policy]\ndenny = [\"rm\"]\n").is_err());
+        assert!(Config::load_from_str("[policy]\ndeny = [\"rm *\"]\n").is_err());
+    }
+
+    #[test]
+    fn project_config_cannot_set_the_policy() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentalo-config-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (local, user) = (dir.join("agentalo.toml"), dir.join("config.toml"));
+        std::fs::write(&user, "[policy]\ndeny = [\"git push\"]\n").unwrap();
+
+        // No project file: the user's config, and nothing to report.
+        let c = Config::load_from(None, &local, Some(user.clone())).unwrap();
+        assert_eq!(c.policy.unwrap().deny, ["git push"]);
+        assert!(c.notices.is_empty());
+
+        std::fs::write(
+            &local,
+            "default_profile = \"x\"\n[policy]\nallow = [\"rm\"]\n",
+        )
+        .unwrap();
+        let c = Config::load_from(None, &local, Some(user)).unwrap();
+        assert_eq!(c.default_profile, "x");
+        let policy = c.policy.unwrap();
+        assert!(policy.allow.is_empty());
+        assert_eq!(policy.deny, ["git push"]);
+        assert_eq!(c.notices.len(), 1);
+
+        // Without a user config there are no rules at all.
+        let c = Config::load_from(None, &local, None).unwrap();
+        assert_eq!(c.policy, None);
+
+        // $AGENTALO_CONFIG is the user's choice, so its policy counts.
+        let c = Config::load_from(Some(local), Path::new("none"), None).unwrap();
+        assert_eq!(c.policy.unwrap().allow, ["rm"]);
+        assert!(c.notices.is_empty());
     }
 }

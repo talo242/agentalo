@@ -6,6 +6,7 @@ mod instructions;
 mod keychain;
 mod llm;
 mod oauth;
+mod policy;
 mod state;
 mod telemetry;
 mod tools;
@@ -17,6 +18,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use crate::agent::Agent;
 use crate::app::App;
 use crate::config::Config;
+use crate::policy::Policy;
 use crate::state::Store;
 use crate::telemetry::Telemetry;
 
@@ -100,8 +102,22 @@ async fn main() -> Result<()> {
         )));
     }
     let cwd = std::env::current_dir().context("could not read the working directory")?;
+    let policy = Policy::new(&cwd, config.policy.clone().unwrap_or_default())?;
+    for notice in &config.notices {
+        let _ = event_tx.send(agent::UiEvent::Info(notice.clone()));
+    }
     let telemetry = Telemetry::init();
-    tokio::spawn(Agent::new(client, event_tx, telemetry.clone(), store.clone(), cwd).run(cmd_rx));
+    tokio::spawn(
+        Agent::new(
+            client,
+            event_tx,
+            telemetry.clone(),
+            store.clone(),
+            cwd,
+            policy,
+        )
+        .run(cmd_rx),
+    );
 
     let mut app = App::new(config, &profile, cmd_tx, store);
     let mut terminal = ratatui::init();

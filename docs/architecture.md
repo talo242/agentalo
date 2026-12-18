@@ -10,6 +10,7 @@ page explains how those pieces fit together, using the code as it is today.
 | `src/app.rs` | The TUI: input, transcript, approvals, slash commands |
 | `src/agent.rs` | The agent loop and the conversation history |
 | `src/llm.rs` | Streaming `/chat/completions` client and the `Message` types |
+| `src/policy.rs` | Decides whether a command runs, asks or is refused |
 | `src/tools.rs` | Tool schemas and tool execution (`read_file`, `bash`) |
 | `src/config.rs` | Profiles (base URL, model, where the API key comes from) |
 | `src/oauth.rs`, `src/keychain.rs` | OpenRouter sign-in and key storage ([ADR 1](adr/0001-openrouter-sign-in-with-keychain.md)) |
@@ -53,9 +54,9 @@ model (section 7). Neither can stop a turn or stop agentalo from starting.
   `agent.rs`.
 - The UI loop (`app::run`) waits on keyboard events, agent events and a
   spinner tick at the same time, and redraws after each one.
-- Approval is a request with a reply: `bash` sends a `UiEvent::Approval`
-  carrying a `oneshot::Sender<bool>` and waits. Pressing `y` or `n` in the UI
-  sends the answer back over that oneshot.
+- Approval is a request with a reply: when the policy says ask, `bash`
+  sends a `UiEvent::Approval` carrying a `oneshot::Sender<bool>` and waits.
+  Pressing `y` or `n` in the UI sends the answer back over that oneshot.
 - Each user message comes with a `CancellationToken`. Esc or Ctrl-C in the UI
   cancels it, and every await in the turn (HTTP request, stream read,
   approval, running command) watches it.
@@ -91,7 +92,7 @@ sequenceDiagram
             loop each call
                 A-->>App: ToolCall { name, summary }
                 A->>T: execute(name, args)
-                opt bash
+                opt bash, when the policy says ask
                     T-->>App: Approval { reply }
                     U->>App: y / n
                     App-->>T: reply.send(bool)
@@ -248,7 +249,7 @@ What the two tools do to stay safe and useful:
 
 | | `read_file` | `bash` |
 |---|---|---|
-| Approval | none | every command, via `UiEvent::Approval` |
+| Policy | refuses paths outside the start directory | runs, asks via `UiEvent::Approval`, or refuses ([ADR 5](adr/0005-command-policy.md)) |
 | Limits | 400 lines by default, 500 chars per line, `offset` to page | 120 s timeout, killed on cancel |
 | Output | numbered lines, with a hint when there is more | stdout, `[stderr]`, `[exit code N]` |
 | Cap | 30,000 bytes per result, with a truncation note | same |

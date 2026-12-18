@@ -18,6 +18,7 @@ use crate::config::Profile;
 use crate::context::{Breakdown, Window, WindowFinder, estimate};
 use crate::instructions::{self, Instructions};
 use crate::llm::{Cancelled, Client, Message, Usage};
+use crate::policy::Policy;
 use crate::state::Store;
 use crate::telemetry::{Outcome, Telemetry, Turn};
 use crate::tools::{self, ToolOutput};
@@ -174,6 +175,7 @@ pub struct Agent {
     window_known: Arc<Mutex<Option<ProbeKey>>>,
     /// Where agentalo was started; AGENTS.md files are looked up from here.
     cwd: PathBuf,
+    policy: Policy,
     instructions: Instructions,
 }
 
@@ -184,6 +186,7 @@ impl Agent {
         telemetry: Telemetry,
         store: Store,
         cwd: PathBuf,
+        policy: Policy,
     ) -> Self {
         let mut agent = Self {
             client,
@@ -195,6 +198,7 @@ impl Agent {
             reported: None,
             window_known: Arc::default(),
             cwd,
+            policy,
             instructions: Instructions::default(),
         };
         agent.reset();
@@ -431,7 +435,14 @@ impl Agent {
                 let span = trace.tool(&call.function.name, raw);
                 let output = match args {
                     Ok(args) => {
-                        tools::execute(&call.function.name, &args, &self.events, cancel).await?
+                        tools::execute(
+                            &call.function.name,
+                            &args,
+                            &self.policy,
+                            &self.events,
+                            cancel,
+                        )
+                        .await?
                     }
                     Err(msg) => ToolOutput::error(msg),
                 };
@@ -637,6 +648,7 @@ mod tests {
             Telemetry::disabled(),
             Store::at(std::env::temp_dir().join("agentalo-agent-test-state.toml")),
             cwd.to_owned(),
+            Policy::new(cwd, Default::default()).unwrap(),
         );
         (agent, rx)
     }

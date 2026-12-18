@@ -1,8 +1,8 @@
 # agentalo
 
 A small agent harness in Rust: a `ratatui` TUI, a streaming client for
-OpenAI-compatible APIs, and a tool loop with `read_file` and `bash`. Each
-`bash` command needs your approval before it runs.
+OpenAI-compatible APIs, and a tool loop with `read_file` and `bash`. Simple
+read-only commands run right away; the rest need your approval.
 
 ![preview](docs/preview.png)
 
@@ -92,6 +92,35 @@ running agentalo in a repository you don't trust. If Langfuse tracing is on,
 the text is also recorded in the traces. See
 [ADR 4](docs/adr/0004-agents-md-instructions.md).
 
+### Command policy
+
+Before running a `bash` command, agentalo checks what it does:
+
+- **Runs:** simple read-only commands, such as `ls`, `cat`, `rg`, `find` and
+  `git status`, alone or combined with `|`, `&&`, `||` and `;`.
+- **Asks:** everything else, including redirects, `$`, unquoted wildcards and
+  flags it doesn't know.
+- **Refuses:** commands that name a path outside the directory you started
+  agentalo in. `read_file` has the same limit. To work elsewhere, start
+  agentalo there.
+
+Add your own rules in `~/.config/agentalo/config.toml`. Each one matches the
+leading words of a command; `deny` wins over `ask`, and `ask` over `allow`:
+
+```toml
+[policy]
+allow = ["cargo test", "cargo check"]
+ask = ["git show"]
+deny = ["git push", "rm -rf"]
+```
+
+`[policy]` in `./agentalo.toml` is ignored, so a repository can't approve its
+own commands.
+
+This is not a sandbox: agentalo only sees the command's text. A script or a
+build can still reach outside the directory once you approve or allow it. See
+[ADR 5](docs/adr/0005-command-policy.md).
+
 ### API keys
 
 A profile gets its key from:
@@ -125,6 +154,7 @@ conversation.
 - `src/llm.rs`: OpenAI-compatible streaming client (SSE parsing, putting tool calls back together)
 - `src/agent.rs`: the agent loop: model → tools → model, cancellation, history repair
 - `src/instructions.rs`: finds and reads the project's `AGENTS.md` files
+- `src/policy.rs`: decides whether a command runs, asks or is refused
 - `src/tools.rs`: tool schemas and implementations
 - `src/app.rs`: the TUI
 
